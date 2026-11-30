@@ -1,5 +1,7 @@
 # printlabel
 
+[![circus](https://build.brkn.lol/badge/printlabel.svg)](https://build.brkn.lol/badge/printlabel)
+
 Print text, images, QR codes, and NetBox device labels to a Brother P-Touch Cube from Linux.
 
 ## Install
