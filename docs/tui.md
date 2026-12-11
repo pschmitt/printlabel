@@ -11,7 +11,17 @@ NetBox labels with a live preview. Printing, printer status and NetBox
 searches run in the background.
 
 Images show in kitty graphics, sixel or iTerm when the terminal supports
-them, else in half blocks.
+them, else in half blocks. Inside tmux, images are sized for the client
+that is looking at the pane. In NetBox mode the preview also shows the
+object's details and, for devices, the device type picture.
+
+The mouse works too: click a tab, a history entry, a form field or a value
+to change it, double-click to print, and scroll lists with the wheel.
+
+Inside tmux, Ctrl-H arrives as Backspace; it switches to the history only
+when no text field has the focus (`Esc` always does). Set
+`PRINTLABEL_TUI_LOG=FILE` to record every terminal event when keys seem
+to go missing.
 
 ## Keys
 
@@ -28,7 +38,7 @@ them, else in half blocks.
 | New label | `←` `→` `Space` | Change the type, icon or a toggle |
 | New label | `Enter` | Print (search in the NetBox field) |
 | New label | `Esc` | Back to the history |
-| Everywhere | `F1` `F2` | Switch tabs |
+| Everywhere | `Ctrl-H` `Ctrl-N` | History, new label |
 | Everywhere | `Ctrl-P` `Ctrl-S` | Print, printer status |
 | Everywhere | `?` `Ctrl-C` | Help, quit |
 

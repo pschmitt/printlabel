@@ -3,14 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use image::DynamicImage;
 use ratatui::crossterm::event::{
-    self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -197,6 +200,11 @@ impl Field {
         }
     }
 
+    /// Changed by cycling or toggling rather than typing.
+    fn is_choice(self) -> bool {
+        matches!(self, Field::Mode | Field::Icon) || self.is_toggle()
+    }
+
     fn is_toggle(self) -> bool {
         matches!(
             self,
@@ -249,6 +257,7 @@ enum Msg {
     Tape(String),
     PrintDone(Result<(), String>),
     NetboxResults(Result<Vec<Value>, String>),
+    DeviceImage(String, Option<PathBuf>),
 }
 
 enum Popup {
@@ -292,12 +301,38 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     quit: bool,
+
+    /// The selected NetBox device's type picture, by object key.
+    device_key: Option<String>,
+    device_proto: Option<StatefulProtocol>,
+
+    // Where things were drawn, for mouse clicks.
+    tab_areas: Vec<(Rect, Tab)>,
+    history_area: Rect,
+    field_areas: Vec<(usize, Rect, Rect)>,
+    netbox_area: Rect,
+    last_click: Option<(Instant, u16, u16)>,
 }
 
 pub fn run(args: &TuiArgs) -> Result<()> {
     let mut terminal = ratatui::init();
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    let picker = with_viewer_cell_size(picker());
+    let mut stdout = std::io::stdout();
+    let _ = ratatui::crossterm::execute!(stdout, EnableMouseCapture);
+    // Tell Ctrl-H from Backspace where the terminal can (kitty keyboard
+    // protocol). Not inside tmux: there crossterm loses keys after the push.
+    let enhanced = std::env::var_os("TMUX").is_none()
+        && ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && ratatui::crossterm::execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok();
     let result = App::new(args.clone(), picker).and_then(|mut app| app.run(&mut terminal));
+    if enhanced {
+        let _ = ratatui::crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = ratatui::crossterm::execute!(stdout, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -348,6 +383,13 @@ impl App {
             tx,
             rx,
             quit: false,
+            device_key: None,
+            device_proto: None,
+            tab_areas: Vec::new(),
+            history_area: Rect::default(),
+            field_areas: Vec::new(),
+            netbox_area: Rect::default(),
+            last_click: None,
         };
         app.reload_history();
         if app.entries.is_empty() {
@@ -358,13 +400,39 @@ impl App {
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let mut replies = ReplyFilter::default();
+        // PRINTLABEL_TUI_LOG=FILE records every terminal event, for debugging.
+        let mut event_log = std::env::var_os("PRINTLABEL_TUI_LOG")
+            .and_then(|path| std::fs::File::create(path).ok());
+        let mut cell_checked_at = Instant::now();
         while !self.quit {
+            terminal.autoresize()?;
+            if cell_checked_at.elapsed() >= CELL_CHECK_INTERVAL {
+                cell_checked_at = Instant::now();
+                self.check_cell_size();
+            }
             terminal.draw(|frame| self.draw(frame))?;
             if event::poll(Duration::from_millis(100))? {
-                if let TermEvent::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        self.on_key(key);
+                let input = event::read()?;
+                if let Some(log) = event_log.as_mut() {
+                    use std::io::Write as _;
+                    let _ = writeln!(log, "{input:?}");
+                }
+                match input {
+                    TermEvent::Key(key) if replies.swallow(&key) => {}
+                    TermEvent::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                    TermEvent::Mouse(mouse) => self.on_mouse(mouse),
+                    TermEvent::Resize(_, _) => {
+                        // Redraw everything: after a tmux client switch or a
+                        // resize, the old frame and images are left behind.
+                        terminal.autoresize()?;
+                        terminal.clear()?;
+                        // The new viewer may have a different cell size.
+                        cell_checked_at = Instant::now()
+                            .checked_sub(CELL_CHECK_INTERVAL)
+                            .unwrap_or(cell_checked_at);
                     }
+                    _ => {}
                 }
             }
             while let Ok(msg) = self.rx.try_recv() {
@@ -372,6 +440,17 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Re-encode every image when the viewing tmux client's cell size
+    /// changed: images are encoded for one cell size.
+    fn check_cell_size(&mut self) {
+        let updated = with_viewer_cell_size(self.picker.clone());
+        if updated.font_size() != self.picker.font_size() {
+            self.picker = updated;
+            self.entry_protos.clear();
+            self.refresh_preview();
+        }
     }
 
     // ---- state ----------------------------------------------------------
@@ -488,7 +567,42 @@ impl App {
         }
     }
 
+    /// Fetch the selected device's type picture in the background.
+    fn load_device_image(&mut self) {
+        let object = (self.mode == Mode::Netbox)
+            .then(|| {
+                self.netbox_list
+                    .selected()
+                    .and_then(|i| self.netbox_results.get(i))
+            })
+            .flatten()
+            .cloned();
+        let key = object
+            .as_ref()
+            .map(|o| format!("{}:{}", netbox::kind(o), netbox::id(o)));
+        if key == self.device_key {
+            return;
+        }
+        self.device_key = key.clone();
+        self.device_proto = None;
+        let (Some(object), Some(key)) = (object, key) else {
+            return;
+        };
+        if netbox::kind(&object) != "device" {
+            return;
+        }
+        let Ok(netbox) = Netbox::new(self.args.netbox_url.clone(), self.args.netbox_token.clone())
+        else {
+            return;
+        };
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::DeviceImage(key, netbox.device_image(&object)));
+        });
+    }
+
     fn refresh_preview(&mut self) {
+        self.load_device_image();
         self.preview_proto = None;
         self.preview = None;
         self.preview_error = None;
@@ -613,6 +727,13 @@ impl App {
                 self.refresh_preview();
             }
             Msg::NetboxResults(Err(err)) => self.status = format!("NetBox: {err}"),
+            Msg::DeviceImage(key, path) => {
+                if self.device_key.as_deref() == Some(key.as_str()) {
+                    self.device_proto = path
+                        .and_then(|p| image::open(p).ok())
+                        .map(|image| self.picker.new_resize_protocol(image));
+                }
+            }
         }
     }
 
@@ -629,14 +750,27 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::F(1) => self.tab = Tab::History,
-            KeyCode::F(2) => self.tab = Tab::Compose,
+            KeyCode::Char('h') if ctrl => self.tab = Tab::History,
+            // Without the kitty keyboard protocol (tmux), Ctrl-H arrives as
+            // Backspace: take it as Ctrl-H where nothing is being typed.
+            KeyCode::Backspace if !self.typing() => self.tab = Tab::History,
+            KeyCode::Char('n') if ctrl => self.tab = Tab::Compose,
             KeyCode::Char('p') if ctrl => self.print_current(),
             KeyCode::Char('s') if ctrl => self.query_printer(),
             _ => match self.tab {
                 Tab::History => self.on_history_key(key),
                 Tab::Compose => self.on_compose_key(key),
             },
+        }
+    }
+
+    /// Whether keys go to a text field right now.
+    fn typing(&self) -> bool {
+        match self.tab {
+            Tab::History => self.filtering,
+            Tab::Compose => fields(self.mode)
+                .get(self.focus)
+                .is_some_and(|f| f.is_input()),
         }
     }
 
@@ -773,51 +907,32 @@ impl App {
             KeyCode::Esc => self.tab = Tab::History,
             KeyCode::Tab => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::BackTab => self.focus = (self.focus + fields.len() - 1) % fields.len(),
-            KeyCode::Down if field == Field::NetboxResults => {
-                let len = self.netbox_results.len();
-                let next = self
-                    .netbox_list
-                    .selected()
-                    .map_or(0, |i| (i + 1).min(len.saturating_sub(1)));
-                self.netbox_list.select((len > 0).then_some(next));
+            // Up and Down move through the results and leave them at either end.
+            KeyCode::Down
+                if field == Field::NetboxResults
+                    && self
+                        .netbox_list
+                        .selected()
+                        .is_some_and(|i| i + 1 < self.netbox_results.len()) =>
+            {
+                self.netbox_list
+                    .select(self.netbox_list.selected().map(|i| i + 1));
                 changed = true;
             }
-            KeyCode::Up if field == Field::NetboxResults => {
-                let previous = self
-                    .netbox_list
-                    .selected()
-                    .map_or(0, |i| i.saturating_sub(1));
+            KeyCode::Up
+                if field == Field::NetboxResults
+                    && self.netbox_list.selected().is_some_and(|i| i > 0) =>
+            {
                 self.netbox_list
-                    .select((!self.netbox_results.is_empty()).then_some(previous));
+                    .select(self.netbox_list.selected().map(|i| i - 1));
                 changed = true;
             }
             KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
             KeyCode::Enter if field == Field::NetboxQuery => self.search_netbox(),
             KeyCode::Enter => self.print_current(),
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field == Field::Mode => {
-                let step = if key.code == KeyCode::Left {
-                    Mode::ALL.len() - 1
-                } else {
-                    1
-                };
-                let index = Mode::ALL.iter().position(|&m| m == self.mode).unwrap_or(0);
-                self.mode = Mode::ALL[(index + step) % Mode::ALL.len()];
-                changed = true;
-            }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field == Field::Icon => {
-                let step = if key.code == KeyCode::Left {
-                    icons::NAMES.len() - 1
-                } else {
-                    1
-                };
-                self.icon = (self.icon + step) % icons::NAMES.len();
-                changed = true;
-            }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field.is_toggle() => {
-                if !self.toggles.remove(&field) {
-                    self.toggles.insert(field);
-                }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field.is_choice() => {
+                self.change_value(field, key.code != KeyCode::Left);
                 changed = true;
             }
             _ if field.is_input() => {
@@ -826,11 +941,145 @@ impl App {
             }
             _ => {}
         }
-        if changed && field == Field::Font {
+        if changed {
+            self.after_change(field);
+        }
+    }
+
+    /// Cycle a type or icon, or flip a toggle.
+    fn change_value(&mut self, field: Field, forward: bool) {
+        match field {
+            Field::Mode => {
+                let step = if forward { 1 } else { Mode::ALL.len() - 1 };
+                let index = Mode::ALL.iter().position(|&m| m == self.mode).unwrap_or(0);
+                self.mode = Mode::ALL[(index + step) % Mode::ALL.len()];
+            }
+            Field::Icon => {
+                let step = if forward { 1 } else { icons::NAMES.len() - 1 };
+                self.icon = (self.icon + step) % icons::NAMES.len();
+            }
+            f if f.is_toggle() => {
+                if !self.toggles.remove(&f) {
+                    self.toggles.insert(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn after_change(&mut self, field: Field) {
+        if field == Field::Font {
             self.reload_fonts();
         }
-        if changed && field != Field::NetboxQuery && field != Field::Count {
+        if field != Field::NetboxQuery && field != Field::Count {
             self.refresh_preview();
+        }
+    }
+
+    // ---- mouse ----------------------------------------------------------
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.popup.is_some() {
+            return;
+        }
+        let (x, y) = (mouse.column, mouse.row);
+        let inside = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if self.tab == Tab::History {
+                    let len = self.visible.len();
+                    let current = self.list.selected().unwrap_or(0);
+                    let next = if down {
+                        (current + 1).min(len.saturating_sub(1))
+                    } else {
+                        current.saturating_sub(1)
+                    };
+                    self.list.select((len > 0).then_some(next));
+                } else if inside(self.netbox_area) && !self.netbox_results.is_empty() {
+                    let len = self.netbox_results.len();
+                    let current = self.netbox_list.selected().unwrap_or(0);
+                    let next = if down {
+                        (current + 1).min(len - 1)
+                    } else {
+                        current.saturating_sub(1)
+                    };
+                    self.netbox_list.select(Some(next));
+                    self.refresh_preview();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let double = self.last_click.is_some_and(|(at, cx, cy)| {
+                    at.elapsed() < Duration::from_millis(400) && cx == x && cy == y
+                });
+                self.last_click = Some((Instant::now(), x, y));
+                if let Some(&(_, tab)) = self.tab_areas.iter().find(|(r, _)| inside(*r)) {
+                    self.tab = tab;
+                    return;
+                }
+                match self.tab {
+                    Tab::History => self.click_history(x, y, double),
+                    Tab::Compose => self.click_compose(x, y, double),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click_history(&mut self, x: u16, y: u16, double: bool) {
+        let area = self.history_area.inner(Margin::new(1, 1));
+        if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() {
+            return;
+        }
+        let index = self.list.offset() + usize::from(y - area.y);
+        if index < self.visible.len() {
+            self.filtering = false;
+            self.list.select(Some(index));
+            if double {
+                self.print_current();
+            }
+        }
+    }
+
+    fn click_compose(&mut self, x: u16, y: u16, double: bool) {
+        let inside = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+        let fields = fields(self.mode);
+        let Some(&(index, label, value)) = self
+            .field_areas
+            .iter()
+            .find(|(_, l, v)| inside(*l) || inside(*v))
+        else {
+            return;
+        };
+        let Some(&field) = fields.get(index) else {
+            return;
+        };
+        self.focus = index;
+        match field {
+            Field::NetboxResults if inside(value) => {
+                let row = self.netbox_list.offset() + usize::from(y - value.y);
+                if row < self.netbox_results.len() {
+                    self.netbox_list.select(Some(row));
+                    self.refresh_preview();
+                    if double {
+                        self.print_current();
+                    }
+                }
+            }
+            f if f.is_choice() && inside(value) => {
+                // The left arrow of "◀ value ▶" goes back, the rest forward.
+                let forward = f.is_toggle() || x > value.x + 1;
+                self.change_value(f, forward);
+                self.after_change(f);
+            }
+            f if f.is_input() && inside(value) => {
+                if let Some(input) = self.inputs.get_mut(&f) {
+                    input.cursor = usize::from(x - value.x).min(input.value.chars().count());
+                }
+            }
+            _ => {
+                let _ = label;
+            }
         }
     }
 
@@ -892,8 +1141,8 @@ impl App {
         }
     }
 
-    fn draw_header(&self, frame: &mut Frame, area: Rect) {
-        let tabs = Tabs::new(vec![" History [F1] ", " New label [F2] "])
+    fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
+        let tabs = Tabs::new(vec![" History [Ctrl-H] ", " New label [Ctrl-N] "])
             .select(match self.tab {
                 Tab::History => 0,
                 Tab::Compose => 1,
@@ -903,6 +1152,25 @@ impl App {
         let [left, right] =
             Layout::horizontal([Constraint::Min(30), Constraint::Length(44)]).areas(area);
         frame.render_widget(tabs, left);
+        let history_width = " History [Ctrl-H] ".chars().count() as u16;
+        let compose_width = " New label [Ctrl-N] ".chars().count() as u16;
+        self.tab_areas = vec![
+            (
+                Rect {
+                    width: history_width,
+                    ..left
+                },
+                Tab::History,
+            ),
+            (
+                Rect {
+                    x: left.x + history_width,
+                    width: compose_width,
+                    ..left
+                },
+                Tab::Compose,
+            ),
+        ];
         let tape = match &self.tape {
             Some(tape) => format!("tape: {tape} "),
             None => "printer: ? (Ctrl-S) ".into(),
@@ -1007,6 +1275,7 @@ impl App {
             )
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(list, list_area, &mut self.list);
+        self.history_area = list_area;
         if empty {
             let hint = if self.entries.is_empty() {
                 "No labels printed yet.\nPress n to make one."
@@ -1067,11 +1336,18 @@ impl App {
     }
 
     fn draw_compose(&mut self, frame: &mut Frame, area: Rect) {
-        let [form_area, preview_area] =
-            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
-                .areas(area);
         let fields = fields(self.mode);
         self.focus = self.focus.min(fields.len() - 1);
+        // The form on top, as high as its fields (NetBox results get a few
+        // rows), and the full-width preview below: labels are long and flat.
+        let results_rows = if fields.contains(&Field::NetboxResults) {
+            7
+        } else {
+            0
+        };
+        let form_height = fields.len() as u16 + results_rows + 2;
+        let [form_area, preview_area] =
+            Layout::vertical([Constraint::Length(form_height), Constraint::Min(6)]).areas(area);
 
         let block = Block::bordered()
             .title(" New label ")
@@ -1090,10 +1366,16 @@ impl App {
             })
             .collect();
         let rows = Layout::vertical(heights).spacing(0).split(inner);
+        self.field_areas.clear();
+        self.netbox_area = Rect::default();
         for (i, (&field, row)) in fields.iter().zip(rows.iter()).enumerate() {
             let focused = i == self.focus;
             let [label_area, value_area] =
                 Layout::horizontal([Constraint::Length(17), Constraint::Min(5)]).areas(*row);
+            self.field_areas.push((i, label_area, value_area));
+            if field == Field::NetboxResults {
+                self.netbox_area = value_area;
+            }
             let label_style = if focused {
                 Style::new().fg(ACCENT).bold()
             } else {
@@ -1168,6 +1450,13 @@ impl App {
         let block = Block::bordered().title(" Preview ");
         let inner = block.inner(preview_area);
         frame.render_widget(block, preview_area);
+        // NetBox: the object's details and device type picture on the right.
+        let side_width = if self.mode == Mode::Netbox { 40 } else { 0 };
+        let [inner, side_area] = Layout::horizontal([
+            Constraint::Percentage(100 - side_width),
+            Constraint::Percentage(side_width),
+        ])
+        .areas(inner);
         let [image_area, info_area] =
             Layout::vertical([Constraint::Min(4), Constraint::Length(4)]).areas(inner);
         if let Some(proto) = self.preview_proto.as_mut() {
@@ -1200,11 +1489,17 @@ impl App {
                     .filter(|(_, v)| !v.is_empty())
                     .map(|(k, v)| kv(k, &v))
                     .collect();
-                let area = image_area.inner(Margin::new(0, 0));
-                let [_, details] =
-                    Layout::vertical([Constraint::Min(3), Constraint::Length(lines.len() as u16)])
-                        .areas(area);
+                let [picture, details] =
+                    Layout::vertical([Constraint::Min(0), Constraint::Length(lines.len() as u16)])
+                        .areas(side_area);
                 frame.render_widget(Paragraph::new(lines), details);
+                if let Some(proto) = self.device_proto.as_mut() {
+                    frame.render_stateful_widget(
+                        StatefulImage::default().resize(Resize::Fit(None)),
+                        picture,
+                        proto,
+                    );
+                }
             }
         }
     }
@@ -1297,15 +1592,170 @@ History
   ↑↓ j k      select            Enter p   print again
   + -         copies            /         filter by name
   r           rename            d         delete
-  n Tab F2    new label         s         ask the printer
+  n Tab       new label         s         ask the printer
   q           quit
 
 New label
   Tab ↑↓      next field        ←→ Space  change type, icon, toggles
   Enter       print (search in the NetBox field)
-  Esc F1      back to the history
+  Esc         back to the history
 
 Everywhere
-  Ctrl-P print   Ctrl-S printer status   Ctrl-C quit
+  Ctrl-H history   Ctrl-N new label   Ctrl-P print
+  Ctrl-S printer status   Ctrl-C quit
+  Mouse: click to select, double-click to print, wheel to scroll
 
 Press any key to close.";
+
+/// The image protocol and cell size. In kitty (also inside tmux) both are
+/// known without asking the terminal; only other terminals are queried.
+/// ratatui-image's query leaves a thread reading stdin when the terminal does
+/// not answer within a second, and that thread then swallows keystrokes.
+fn picker() -> Picker {
+    let kitty = std::env::var("KITTY_WINDOW_ID").is_ok_and(|id| !id.is_empty())
+        || std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
+    if kitty {
+        let mut picker = Picker::from_fontsize(ioctl_cell_size().unwrap_or((10, 20)));
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        return picker;
+    }
+    Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((10, 20)))
+}
+
+/// The cell size in pixels from the terminal's window size, if it reports pixels.
+fn ioctl_cell_size() -> Option<(u16, u16)> {
+    let mut ws = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ fills the winsize struct.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0)
+        .then(|| (ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row))
+}
+
+/// How often to re-check the viewing tmux client's cell size.
+const CELL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Inside tmux the cell-size query is answered with some client's size, which
+/// is wrong when clients with different fonts or DPI share the session: kitty
+/// then draws images too large and crops them. Use the cell size of the client
+/// actually looking at this pane.
+fn with_viewer_cell_size(picker: Picker) -> Picker {
+    let Some(cell) = tmux_viewer_cell_size() else {
+        return picker;
+    };
+    if cell == picker.font_size() {
+        return picker;
+    }
+    let protocol = picker.protocol_type();
+    let mut updated = Picker::from_fontsize(cell);
+    updated.set_protocol_type(protocol);
+    updated
+}
+
+fn tmux_viewer_cell_size() -> Option<(u16, u16)> {
+    std::env::var_os("TMUX")?;
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"])?;
+    let clients = tmux(&[
+        "list-clients",
+        "-F",
+        "#{client_activity}\t#{window_id}\t#{client_cell_width}\t#{client_cell_height}",
+    ])?;
+    viewer_cell_size(&clients, window.trim())
+}
+
+/// Cell size of the most recently active client viewing `window`, from
+/// `list-clients` output (activity, window id, cell width, cell height).
+fn viewer_cell_size(clients: &str, window: &str) -> Option<(u16, u16)> {
+    clients
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [activity, window_id, width, height] = fields[..] else {
+                return None;
+            };
+            let (width, height): (u16, u16) = (width.parse().ok()?, height.parse().ok()?);
+            (window_id == window && width > 0 && height > 0)
+                .then_some((activity.parse::<u64>().ok()?, (width, height)))
+        })
+        .max_by_key(|(activity, _)| *activity)
+        .map(|(_, cell)| cell)
+}
+
+/// Swallows late terminal replies that crossterm hands over as keystrokes.
+///
+/// The startup image-protocol query gives up after a second; when kitty's
+/// answer (`ESC _Gi=31;OK ESC \`, often slow through tmux) arrives later, it
+/// would be read as typed keys. crossterm reports the APC introducer `ESC _`
+/// as Alt+`_` and the terminator `ESC \` as Alt+`\`; everything in between
+/// belongs to the reply.
+#[derive(Default)]
+struct ReplyFilter {
+    since: Option<Instant>,
+}
+
+impl ReplyFilter {
+    /// A reply arrives in one burst; give up on a missing terminator after this.
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn swallow(&mut self, key: &KeyEvent) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some(since) = self.since {
+            if since.elapsed() <= Self::TIMEOUT {
+                if (alt && key.code == KeyCode::Char('\\')) || key.code == KeyCode::Esc {
+                    self.since = None;
+                }
+                return true;
+            }
+            self.since = None;
+        }
+        if alt && key.code == KeyCode::Char('_') {
+            self.since = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_terminal_replies_are_not_keystrokes() {
+        let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let mut filter = ReplyFilter::default();
+        // ESC _ G i = 3 1 ; O K ESC \
+        assert!(filter.swallow(&alt('_')));
+        for c in "Gi=31;OK".chars() {
+            assert!(filter.swallow(&key(c)), "{c}");
+        }
+        assert!(filter.swallow(&alt('\\')));
+        assert!(!filter.swallow(&key('q')));
+        assert!(!filter.swallow(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn cell_size_comes_from_the_active_viewer() {
+        let clients = "100\t@1\t19\t39\n200\t@1\t12\t24\n300\t@2\t8\t16\n";
+        assert_eq!(viewer_cell_size(clients, "@1"), Some((12, 24)));
+        assert_eq!(viewer_cell_size(clients, "@2"), Some((8, 16)));
+        assert_eq!(viewer_cell_size(clients, "@3"), None);
+        assert_eq!(viewer_cell_size("100\t@1\t\t\n200\t@1\t0\t0\n", "@1"), None);
+    }
+}
