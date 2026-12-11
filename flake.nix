@@ -51,7 +51,10 @@
         };
 
         # Dependencies alone, so a source change rebuilds only printlabel.
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        # A fixed version keeps them cached across commits.
+        cargoArtifacts = craneLib.buildDepsOnly (
+          builtins.removeAttrs commonArgs [ "env" ] // { version = "deps"; }
+        );
 
         printlabel = craneLib.buildPackage (
           commonArgs
