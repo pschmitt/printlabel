@@ -4,6 +4,7 @@
 mod complete;
 mod history;
 mod icons;
+mod kitty;
 mod label;
 mod netbox;
 mod printer;

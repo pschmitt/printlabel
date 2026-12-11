@@ -23,6 +23,8 @@ use ratatui::{DefaultTerminal, Frame};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, StatefulImage};
+
+use crate::kitty::{self, Fit, KittyImage};
 use serde_json::Value;
 
 use crate::history::{self, Entry, History};
@@ -290,8 +292,10 @@ struct App {
 
     preview: Option<Label>,
     preview_error: Option<String>,
-    preview_proto: Option<StatefulProtocol>,
-    entry_protos: HashMap<PathBuf, StatefulProtocol>,
+    preview_proto: Option<Pic>,
+    entry_protos: HashMap<PathBuf, Pic>,
+    /// The tmux clients showing this pane, which need kitty images sent to them.
+    clients: Vec<String>,
     picker: Picker,
 
     status: String,
@@ -304,7 +308,7 @@ struct App {
 
     /// The selected NetBox device's type picture, by object key.
     device_key: Option<String>,
-    device_proto: Option<StatefulProtocol>,
+    device_proto: Option<Pic>,
 
     // Where things were drawn, for mouse clicks.
     tab_areas: Vec<(Rect, Tab)>,
@@ -379,6 +383,7 @@ impl App {
             preview_error: None,
             preview_proto: None,
             entry_protos: HashMap::new(),
+            clients: tmux_clients(),
             picker,
             status: String::new(),
             progress: None,
@@ -419,6 +424,7 @@ impl App {
                 }
             }
             terminal.draw(|frame| self.draw(frame))?;
+            kitty::flush(terminal.backend_mut())?;
             if event::poll(Duration::from_millis(100))? {
                 let input = event::read()?;
                 if let Some(log) = event_log.as_mut() {
@@ -446,18 +452,54 @@ impl App {
                 self.on_msg(msg);
             }
         }
+        // Free the images in the terminals.
+        self.preview_proto = None;
+        self.device_proto = None;
+        self.entry_protos.clear();
+        kitty::flush(terminal.backend_mut())?;
         Ok(())
     }
 
-    /// Re-encode every image when the viewing tmux client's cell size
-    /// changed: images are encoded for one cell size.
-    /// Re-encode every image when another tmux client (cell size or image
-    /// protocol) looks at the pane. Returns whether anything changed.
+    /// An image for the current protocol: kitty draws it with Unicode
+    /// placeholders of our own, the rest goes through ratatui-image.
+    fn new_pic(&self, image: image::DynamicImage) -> Pic {
+        if self.picker.protocol_type() == ProtocolType::Kitty {
+            Pic::Kitty(KittyImage::new(image))
+        } else {
+            Pic::Proto(self.picker.new_resize_protocol(image))
+        }
+    }
+
+    /// Follow the tmux client looking at the pane. Kitty images are sized in
+    /// cells and every terminal scales them itself, so they only need sending
+    /// again to clients that attached since. Sixel and half blocks are
+    /// encoded for one cell size, and another protocol needs every image
+    /// encoded again: then this returns true, and the screen must be cleared.
     fn check_viewer(&mut self) -> bool {
         let updated = with_viewer(self.picker.clone());
-        let changed = updated.font_size() != self.picker.font_size()
-            || updated.protocol_type() != self.picker.protocol_type();
-        if changed {
+        let kitty = updated.protocol_type() == ProtocolType::Kitty;
+        let changed = updated.protocol_type() != self.picker.protocol_type()
+            || (!kitty && updated.font_size() != self.picker.font_size());
+        let clients = tmux_clients();
+        if kitty && !changed && clients != self.clients {
+            let pics = self
+                .preview_proto
+                .iter_mut()
+                .chain(self.device_proto.iter_mut())
+                .chain(self.entry_protos.values_mut());
+            for pic in pics {
+                if let Pic::Kitty(image) = pic {
+                    image.resend();
+                }
+            }
+        }
+        self.clients = clients;
+        if !changed {
+            // Kitty only uses the cell size for the aspect ratio.
+            self.picker = updated;
+            return false;
+        }
+        {
             self.picker = updated;
             self.entry_protos.clear();
             self.device_proto = None;
@@ -634,7 +676,7 @@ impl App {
                 if let Err(err) = raster::raster_lines(&label.image, label.raw) {
                     self.preview_error = Some(format!("{err:#}"));
                 }
-                self.preview_proto = Some(self.picker.new_resize_protocol(padded(&label.image)));
+                self.preview_proto = Some(self.new_pic(padded(&label.image)));
                 self.preview = Some(label);
             }
             Err(err) => self.preview_error = Some(format!("{err:#}")),
@@ -745,7 +787,7 @@ impl App {
                 if self.device_key.as_deref() == Some(key.as_str()) {
                     self.device_proto = path
                         .and_then(|p| image::open(p).ok())
-                        .map(|image| self.picker.new_resize_protocol(image));
+                        .map(|image| self.new_pic(image));
                 }
             }
         }
@@ -1318,16 +1360,13 @@ impl App {
 
         if !self.entry_protos.contains_key(&entry.base) {
             if let Ok(image) = entry.image() {
-                let proto = self.picker.new_resize_protocol(padded(&image));
-                self.entry_protos.insert(entry.base.clone(), proto);
+                let pic = self.new_pic(padded(&image));
+                self.entry_protos.insert(entry.base.clone(), pic);
             }
         }
-        if let Some(proto) = self.entry_protos.get_mut(&entry.base) {
-            frame.render_stateful_widget(
-                StatefulImage::default().resize(Resize::Scale(None)),
-                image_area,
-                proto,
-            );
+        let cell = self.picker.font_size();
+        if let Some(pic) = self.entry_protos.get_mut(&entry.base) {
+            draw_pic(frame, image_area, pic, cell, Fit::Shrink);
         }
 
         let size = entry.image().map(|i| size_text(&i)).unwrap_or_default();
@@ -1474,12 +1513,9 @@ impl App {
         .areas(inner);
         let [image_area, info_area] =
             Layout::vertical([Constraint::Min(4), Constraint::Length(4)]).areas(inner);
-        if let Some(proto) = self.preview_proto.as_mut() {
-            frame.render_stateful_widget(
-                StatefulImage::default().resize(Resize::Scale(None)),
-                image_area,
-                proto,
-            );
+        let cell = self.picker.font_size();
+        if let Some(pic) = self.preview_proto.as_mut() {
+            draw_pic(frame, image_area, pic, cell, Fit::Shrink);
         }
         let mut info = Vec::new();
         if let Some(label) = &self.preview {
@@ -1508,12 +1544,9 @@ impl App {
                     Layout::vertical([Constraint::Min(0), Constraint::Length(lines.len() as u16)])
                         .areas(side_area);
                 frame.render_widget(Paragraph::new(lines), details);
-                if let Some(proto) = self.device_proto.as_mut() {
-                    frame.render_stateful_widget(
-                        StatefulImage::default().resize(Resize::Fit(None)),
-                        picture,
-                        proto,
-                    );
+                let cell = self.picker.font_size();
+                if let Some(pic) = self.device_proto.as_mut() {
+                    draw_pic(frame, picture, pic, cell, Fit::Fill);
                 }
             }
         }
@@ -1653,6 +1686,52 @@ fn ioctl_cell_size() -> Option<(u16, u16)> {
 
 /// How often to re-check the viewing tmux client's cell size.
 const CELL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// An image ready to draw.
+enum Pic {
+    Kitty(KittyImage),
+    Proto(StatefulProtocol),
+}
+
+fn draw_pic(frame: &mut Frame, area: Rect, pic: &mut Pic, cell: (u16, u16), fit: Fit) {
+    match pic {
+        Pic::Kitty(image) => image.render(area, frame.buffer_mut(), cell, fit),
+        Pic::Proto(proto) => {
+            let resize = match fit {
+                Fit::Shrink => Resize::Scale(None),
+                Fit::Fill => Resize::Fit(None),
+            };
+            frame.render_stateful_widget(StatefulImage::default().resize(resize), area, proto);
+        }
+    }
+}
+
+/// The tmux clients showing this pane's window, sorted; empty outside tmux.
+fn tmux_clients() -> Vec<String> {
+    let Some(pane) = std::env::var_os("TMUX").and(std::env::var("TMUX_PANE").ok()) else {
+        return Vec::new();
+    };
+    let tmux = |args: &[&str]| {
+        Command::new("tmux")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"]);
+    let mut clients: Vec<String> = tmux(&["list-clients", "-F", "#{window_id} #{client_tty}"])
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(id, _)| *id == window.trim())
+        .map(|(_, tty)| tty.to_owned())
+        .collect();
+    clients.sort();
+    clients
+}
 
 /// What the tmux client looking at this pane can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
