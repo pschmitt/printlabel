@@ -72,6 +72,25 @@ NetBox labels:
 ./printlabel --netbox 123 --netbox-url https://netbox.example.com
 ```
 
+## History
+
+Every printed label is kept, so it can be printed again later:
+
+```sh
+./printlabel --history               # list, most recently printed first
+./printlabel --reprint               # pick one with fzf (with image preview)
+./printlabel --reprint 1             # the last label again
+./printlabel --reprint mp4 --count 2 # the label whose name contains "mp4"
+./printlabel --name 'NAS power' --image nas.png
+```
+
+Each label is stored once, as `<name>_<id>.png` plus a `.meta` file, in
+`PRINTLABEL_HISTORY_DIR` (or `--history-dir`), by default
+`${XDG_CACHE_HOME:-~/.cache}/printlabel/history`. Printing the same label
+again updates its timestamp and print count. The name defaults to the label
+text, the QR label text, the NetBox object or the image file name; `--name`
+overrides it. Skip recording with `--no-history` or `PRINTLABEL_HISTORY=0`.
+
 ## NetBox
 
 `printlabel` uses [`nbx`](https://github.com/pschmitt/nbx) for device, rack, module, and inventory item lookup instead of talking to the NetBox API directly.
@@ -97,6 +116,11 @@ NetBox labels:
 - `--simple`: in NetBox mode, print only the QR code and asset tag
 - `--netbox-url URL`: override `NETBOX_URL`
 - `--netbox-token TOKEN`: override `NETBOX_API_TOKEN`
+- `--name NAME`: name the label in the history
+- `--history`: list previously printed labels
+- `--reprint [N|TEXT]`: print a label from the history again (no argument: pick with fzf)
+- `--history-dir DIR`: override `PRINTLABEL_HISTORY_DIR`
+- `--no-history`: do not record this print
 
 ## Notes
 

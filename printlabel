@@ -7,6 +7,8 @@ Usage:
   $(basename "$0") [options] --image PATH
   $(basename "$0") [options] --qr TEXT [LABEL_TEXT ...]
   $(basename "$0") [options] --netbox [QUERY]
+  $(basename "$0") [options] --reprint [N|TEXT]
+  $(basename "$0") --history
 
 Options:
   -h, --help           Show this help message
@@ -27,6 +29,13 @@ Options:
       --invert         Invert black and white
       --preview        Preview in terminal when possible
       --raw            Skip image preprocessing for --image
+      --name NAME      Name the label in the history (default: text, QR, NetBox object or file name)
+      --history        List previously printed labels, most recent first
+      --reprint [SEL]  Print a label from the history again: N (the Nth most recent),
+                       TEXT (matches the name) or nothing (pick with fzf)
+      --history-dir D  History directory, overrides PRINTLABEL_HISTORY_DIR
+                       (default: \${XDG_CACHE_HOME:-~/.cache}/printlabel/history)
+      --no-history     Do not record this print (or set PRINTLABEL_HISTORY=0)
 
 Examples:
   $(basename "$0") 'HELLO'
@@ -42,6 +51,10 @@ Examples:
   $(basename "$0") --netbox 123 --vertical
   $(basename "$0") --netbox 123 --long --vertical
   $(basename "$0") --qr 'https://example.com' --black
+  $(basename "$0") --history
+  $(basename "$0") --reprint
+  $(basename "$0") --reprint 1 --count 2
+  $(basename "$0") --reprint mp4
 EOF
 }
 
@@ -287,7 +300,7 @@ find_fzf() {
     return 0
   fi
 
-  log_error "fzf is required to choose between multiple NetBox devices."
+  log_error "fzf is required to choose between multiple matches."
   return 1
 }
 
@@ -333,6 +346,289 @@ printlabel_cache_dir() {
 
   mkdir -p "${cache_dir}" || return 1
   printf '%s\n' "${cache_dir}"
+}
+
+history_enabled() {
+  case "${PRINTLABEL_HISTORY:-1}" in
+    0|false|no|off)
+      return 1
+      ;;
+  esac
+}
+
+printlabel_history_dir() {
+  local history_dir="${1:-${PRINTLABEL_HISTORY_DIR:-}}"
+
+  if [[ -z "${history_dir}" ]]
+  then
+    history_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/printlabel/history"
+  fi
+
+  mkdir -p "${history_dir}" || return 1
+  printf '%s\n' "${history_dir}"
+}
+
+# Identify a label by its pixels: ImageMagick stamps every PNG it writes
+# with creation times, so the same label rendered twice differs in bytes.
+hash_label_image() {
+  local file="$1"
+  local signature
+
+  if command -v magick >/dev/null 2>&1
+  then
+    signature="$(magick identify -format '%#' "${file}" 2>/dev/null)"
+  elif command -v identify >/dev/null 2>&1
+  then
+    signature="$(identify -format '%#' "${file}" 2>/dev/null)"
+  fi
+
+  if [[ "${signature}" =~ ^[[:xdigit:]]{64}$ ]]
+  then
+    printf '%s\n' "${signature}"
+    return 0
+  fi
+
+  hash_file "${file}"
+}
+
+hash_file() {
+  local file="$1"
+
+  if command -v sha256sum >/dev/null 2>&1
+  then
+    sha256sum "${file}" | awk '{print $1}'
+    return 0
+  fi
+
+  if command -v shasum >/dev/null 2>&1
+  then
+    shasum -a 256 "${file}" | awk '{print $1}'
+    return 0
+  fi
+
+  log_error "A SHA-256 tool is required for the print history."
+  return 1
+}
+
+history_slug() {
+  local text="$1"
+  local slug
+
+  slug="$(
+    printf '%s' "${text}" | \
+      tr '[:upper:]' '[:lower:]' | \
+      tr -c '[:alnum:]' '-' | \
+      tr -s '-' | \
+      cut -c 1-40
+  )"
+  slug="${slug#-}"
+  slug="${slug%-}"
+  printf '%s\n' "${slug:-label}"
+}
+
+history_meta_get() {
+  local meta_file="$1"
+  local key="$2"
+
+  awk -v key="${key}" '
+    index($0, key "=") == 1 {
+      print substr($0, length(key) + 2)
+      exit
+    }
+  ' "${meta_file}" 2>/dev/null
+}
+
+# Each label is stored once, keyed by its image and the raw flag:
+# <slug>_<id>.png plus <slug>_<id>.meta (key=value lines). Printing the
+# same label again only updates the timestamps and the print count.
+record_history() {
+  local history_dir="$1"
+  local image="$2"
+  local mode="$3"
+  local description="$4"
+  local raw="$5"
+  local count="$6"
+  local id
+  local base
+  local meta_file
+  local existing
+  local now
+  local first
+  local prints
+
+  id="$(hash_label_image "${image}")" || return 1
+  id="${id:0:12}"
+  if [[ -n "${raw}" ]]
+  then
+    id="${id}r"
+  fi
+
+  description="$(normalize_label_line "${description}")"
+  existing="$(compgen -G "${history_dir}/*_${id}.meta" | head -n 1)"
+  if [[ -n "${existing}" ]]
+  then
+    base="${existing%.meta}"
+  else
+    base="${history_dir}/$(history_slug "${description}")_${id}"
+  fi
+  meta_file="${base}.meta"
+
+  if [[ ! -f "${base}.png" ]]
+  then
+    cp "${image}" "${base}.png" || return 1
+  fi
+
+  now="$(date +%s)"
+  first="$(history_meta_get "${meta_file}" first)"
+  prints="$(history_meta_get "${meta_file}" prints)"
+  if [[ ! "${prints}" =~ ^[0-9]+$ ]]
+  then
+    prints=0
+  fi
+
+  {
+    printf 'id=%s\n' "${id}"
+    printf 'description=%s\n' "${description}"
+    printf 'mode=%s\n' "${mode}"
+    printf 'raw=%s\n' "${raw:+1}"
+    printf 'first=%s\n' "${first:-${now}}"
+    printf 'last=%s\n' "${now}"
+    printf 'prints=%s\n' "$((prints + count))"
+    printf 'host=%s\n' "$(uname -n)"
+  } > "${meta_file}.tmp" && mv "${meta_file}.tmp" "${meta_file}"
+}
+
+# One line per stored label, most recently printed first:
+# last<TAB>meta file<TAB>mode<TAB>prints<TAB>description
+history_entries() {
+  local history_dir="$1"
+  local meta_file
+
+  for meta_file in "${history_dir}"/*.meta
+  do
+    [[ -f "${meta_file}" ]] || continue
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+      "$(history_meta_get "${meta_file}" last)" \
+      "${meta_file}" \
+      "$(history_meta_get "${meta_file}" mode)" \
+      "$(history_meta_get "${meta_file}" prints)" \
+      "$(history_meta_get "${meta_file}" description)"
+  done | sort -t $'\t' -k 1,1nr
+}
+
+# Numbered list for humans and fzf: N<TAB>date<TAB>mode<TAB>xPRINTS<TAB>description<TAB>meta file
+history_listing() {
+  local history_dir="$1"
+  local index=0
+  local last meta_file mode prints description
+
+  while IFS=$'\t' read -r last meta_file mode prints description
+  do
+    index=$((index + 1))
+    printf '%s\t%s\t%s\tx%s\t%s\t%s\n' \
+      "${index}" \
+      "$(date -d "@${last}" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "${last}")" \
+      "${mode}" \
+      "${prints}" \
+      "${description}" \
+      "${meta_file}"
+  done < <(history_entries "${history_dir}")
+}
+
+print_history() {
+  local history_dir="$1"
+  local listing
+
+  listing="$(history_listing "${history_dir}")"
+  if [[ -z "${listing}" ]]
+  then
+    log_info "No labels printed yet (history: ${history_dir})."
+    return 0
+  fi
+
+  awk -F '\t' '{ printf "%3s  %s  %-7s %5s  %s\n", $1, $2, $3, $4, $5 }' <<< "${listing}"
+}
+
+print_history_fzf_preview() {
+  local meta_file="$1"
+  local image="${meta_file%.meta}.png"
+
+  sed -n 's/^\(description\|mode\|prints\|host\)=/\1: /p' "${meta_file}"
+  printf '\n'
+  if [[ -f "${image}" ]]
+  then
+    if [[ -n "${KITTY_WINDOW_ID:-}" ]] && command -v kitten >/dev/null 2>&1
+    then
+      kitten icat --clear --transfer-mode=memory --stdin=no \
+        --place="${FZF_PREVIEW_COLUMNS:-80}x$((${FZF_PREVIEW_LINES:-20} - 5))@0x5" \
+        "${image}" 2>/dev/null
+    elif command -v timg >/dev/null 2>&1
+    then
+      timg -g "${FZF_PREVIEW_COLUMNS:-80}x$((${FZF_PREVIEW_LINES:-20} - 5))" "${image}" 2>/dev/null
+    fi
+  fi
+}
+
+# Resolve a --reprint selector to a meta file: empty picks with fzf, a number
+# is the Nth most recent label, anything else matches the description.
+select_history_entry() {
+  local history_dir="$1"
+  local selector="$2"
+  local listing
+  local matches
+  local fzf_bin
+  local preview_script
+  local selection
+
+  listing="$(history_listing "${history_dir}")"
+  if [[ -z "${listing}" ]]
+  then
+    log_error "No labels printed yet (history: ${history_dir})."
+    return 1
+  fi
+
+  if [[ "${selector}" =~ ^[0-9]+$ ]]
+  then
+    matches="$(awk -F '\t' -v n="${selector}" '$1 == n' <<< "${listing}")"
+    if [[ -z "${matches}" ]]
+    then
+      log_error "No history entry #${selector}."
+      return 1
+    fi
+  elif [[ -n "${selector}" ]]
+  then
+    matches="$(
+      awk -F '\t' -v q="${selector}" 'index(tolower($5), tolower(q)) > 0' <<< "${listing}"
+    )"
+    if [[ -z "${matches}" ]]
+    then
+      log_error "No printed label matches '${selector}'."
+      return 1
+    fi
+  else
+    matches="${listing}"
+  fi
+
+  if [[ "$(wc -l <<< "${matches}")" -eq 1 && -n "${selector}" ]]
+  then
+    cut -f 6 <<< "${matches}"
+    return 0
+  fi
+
+  fzf_bin="$(find_fzf)" || return 1
+  printf -v preview_script '%q' "${BASH_SOURCE[0]}"
+  selection="$(
+    "${fzf_bin}" \
+      --delimiter $'\t' \
+      --with-nth 1..5 \
+      --no-sort \
+      --prompt 'reprint> ' \
+      --preview-window 'right:50%' \
+      --preview "${preview_script} --history-preview {6}" \
+      <<< "${matches}"
+  )" || return 1
+
+  cut -f 6 <<< "${selection}"
 }
 
 netbox_image_extension() {
@@ -1535,6 +1831,16 @@ main() {
   local asset_tag=""
   local serial_number=""
   local print_index
+  local history_dir_override=""
+  local history_mode=""
+  local history_name=""
+  local history_description=""
+  local history_kind=""
+  local no_history=""
+  local reprint_mode=""
+  local reprint_selector=""
+  local reprint_meta=""
+  local history_dir
 
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   init_color_support
@@ -1640,6 +1946,54 @@ main() {
         raw_mode=1
         shift
         ;;
+      --name)
+        if [[ -z "${2:-}" ]]
+        then
+          echo "Missing name after --name." >&2
+          usage >&2
+          return 2
+        fi
+        history_name="$2"
+        shift 2
+        ;;
+      --history)
+        history_mode=1
+        shift
+        ;;
+      --history-dir)
+        if [[ -z "${2:-}" ]]
+        then
+          echo "Missing directory after --history-dir." >&2
+          usage >&2
+          return 2
+        fi
+        history_dir_override="$2"
+        shift 2
+        ;;
+      --no-history)
+        no_history=1
+        shift
+        ;;
+      --reprint)
+        reprint_mode=1
+        image_mode=1
+        if [[ -n "${2:-}" ]] && [[ ! "${2}" == -* ]]
+        then
+          reprint_selector="$2"
+          shift 2
+        else
+          reprint_selector=""
+          shift
+        fi
+        ;;
+      --history-preview)
+        if [[ -z "${2:-}" ]]
+        then
+          return 2
+        fi
+        print_history_fzf_preview "$2"
+        return $?
+        ;;
       --preview)
         preview_mode=1
         shift
@@ -1690,6 +2044,38 @@ main() {
   done
 
   positional_args=("$@")
+
+  if [[ -n "${history_mode}" ]]
+  then
+    history_dir="$(printlabel_history_dir "${history_dir_override}")" || return 1
+    print_history "${history_dir}"
+    return $?
+  fi
+
+  if [[ -n "${reprint_mode}" ]]
+  then
+    if [[ -n "${image_file}" || -n "${qr_text}" || -n "${netbox_mode}" || ${#positional_args[@]} -gt 0 ]]
+    then
+      echo "--reprint cannot be combined with --image, --qr, --netbox or label text." >&2
+      usage >&2
+      return 2
+    fi
+    if [[ -n "${invert_mode}" || -n "${black_mode}" || -n "${raw_mode}" || -n "${scale}" ]]
+    then
+      echo "--reprint prints the stored label as it was; --invert, --black, --raw and --scale do not apply." >&2
+      return 2
+    fi
+    history_dir="$(printlabel_history_dir "${history_dir_override}")" || return 1
+    reprint_meta="$(select_history_entry "${history_dir}" "${reprint_selector}")" || return 1
+    image_file="${reprint_meta%.meta}.png"
+    if [[ "$(history_meta_get "${reprint_meta}" raw)" == "1" ]]
+    then
+      raw_mode=1
+    fi
+    history_kind="$(history_meta_get "${reprint_meta}" mode)"
+    history_description="$(history_meta_get "${reprint_meta}" description)"
+    log_info "Reprinting: ${history_description} (${history_kind})"
+  fi
 
   if [[ -n "${netbox_fzf_preview_mode}" ]]
   then
@@ -1816,6 +2202,11 @@ main() {
       then
         labelmaker_args+=("-r")
       fi
+      if [[ -z "${reprint_mode}" ]]
+      then
+        history_kind="image"
+        history_description="$(basename "${image_file%.*}")"
+      fi
       preview_label "${preview_mode}" || return 1
     elif [[ -n "${netbox_mode}" ]]
     then
@@ -1874,6 +2265,8 @@ main() {
         "${black_mode}" \
         "${long_mode}" \
         "${vertical_mode}" || return 1
+      history_kind="netbox"
+      history_description="${netbox_object_kind} ${object_name} ${asset_tag}"
 
       if [[ -n "${invert_mode}" ]]
       then
@@ -1900,6 +2293,8 @@ main() {
       else
         render_qr "${qr_text}" "${image_tool}" "${qr_tool}" "${qr_size}" "${black_mode}" || return 1
       fi
+      history_kind="qr"
+      history_description="${qr_label_text:-${qr_text}}"
       if [[ -n "${invert_mode}" ]]
       then
         apply_invert "${image_tool}" "${label_image}" "${label_image}" || return 1
@@ -1914,6 +2309,8 @@ main() {
     trap cleanup EXIT
 
     render_label "${label_text}" "${image_tool}" "${font_name}" || return 1
+    history_kind="text"
+    history_description="${label_text}"
     if [[ -n "${invert_mode}" ]]
     then
       apply_invert "${image_tool}" "${label_image}" "${label_image}" || return 1
@@ -1938,6 +2335,26 @@ main() {
     python3 "${script_dir}/labelmaker.py" -i "${label_image}" "${labelmaker_args[@]}" "${printer_address}" || return 1
     print_index=$((print_index + 1))
   done
+
+  if [[ -z "${no_history}" ]] && history_enabled
+  then
+    if [[ -n "${history_name}" ]]
+    then
+      history_description="${history_name}"
+    fi
+    if history_dir="$(printlabel_history_dir "${history_dir_override}")"
+    then
+      record_history \
+        "${history_dir}" \
+        "${label_image}" \
+        "${history_kind}" \
+        "${history_description}" \
+        "${raw_mode}" \
+        "${count}" || log_warn "Could not record the label in ${history_dir}."
+    else
+      log_warn "Could not create the history directory."
+    fi
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]
