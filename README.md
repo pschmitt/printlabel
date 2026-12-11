@@ -77,12 +77,19 @@ NetBox labels:
 Every printed label is kept, so it can be printed again later:
 
 ```sh
-./printlabel --history               # list, most recently printed first
-./printlabel --reprint               # pick one with fzf (with image preview)
-./printlabel --reprint 1             # the last label again
-./printlabel --reprint mp4 --count 2 # the label whose name contains "mp4"
+./printlabel history                 # list, most recently printed first
+./printlabel history mp4             # only labels whose name contains "mp4"
+./printlabel history show 1          # details and image of the last label
+./printlabel reprint                 # pick one with fzf (with image preview)
+./printlabel reprint 1               # the last label again
+./printlabel reprint mp4 --count 2   # the label whose name contains "mp4"
 ./printlabel --name 'NAS power' --image nas.png
 ```
+
+List numbers stay those of the full list when filtering, so `reprint N`
+prints what `history` showed as N. `--history` and `--reprint` are the
+flag forms. To print the word "history" or "reprint" itself, use
+`./printlabel -- history`.
 
 Each label is stored once, as `<name>_<id>.png` plus a `.meta` file, in
 `PRINTLABEL_HISTORY_DIR` (or `--history-dir`), by default

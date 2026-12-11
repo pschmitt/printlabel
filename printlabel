@@ -8,7 +8,8 @@ Usage:
   $(basename "$0") [options] --qr TEXT [LABEL_TEXT ...]
   $(basename "$0") [options] --netbox [QUERY]
   $(basename "$0") [options] --reprint [N|TEXT]
-  $(basename "$0") --history
+  $(basename "$0") history [list|show] [N|QUERY]
+  $(basename "$0") reprint [N|QUERY] [options]
 
 Options:
   -h, --help           Show this help message
@@ -30,7 +31,7 @@ Options:
       --preview        Preview in terminal when possible
       --raw            Skip image preprocessing for --image
       --name NAME      Name the label in the history (default: text, QR, NetBox object or file name)
-      --history        List previously printed labels, most recent first
+      --history        List previously printed labels (same as: history list)
       --reprint [SEL]  Print a label from the history again: N (the Nth most recent),
                        TEXT (matches the name) or nothing (pick with fzf)
       --history-dir D  History directory, overrides PRINTLABEL_HISTORY_DIR
@@ -51,7 +52,10 @@ Examples:
   $(basename "$0") --netbox 123 --vertical
   $(basename "$0") --netbox 123 --long --vertical
   $(basename "$0") --qr 'https://example.com' --black
-  $(basename "$0") --history
+  $(basename "$0") history
+  $(basename "$0") history mp4
+  $(basename "$0") history show 1
+  $(basename "$0") reprint mp4 --count 2
   $(basename "$0") --reprint
   $(basename "$0") --reprint 1 --count 2
   $(basename "$0") --reprint mp4
@@ -535,8 +539,11 @@ history_listing() {
   done < <(history_entries "${history_dir}")
 }
 
+# List the history; QUERY keeps the entries whose name contains it. The
+# numbers stay those of the full list, so they work with --reprint N.
 print_history() {
   local history_dir="$1"
+  local query="${2:-}"
   local listing
 
   listing="$(history_listing "${history_dir}")"
@@ -546,7 +553,118 @@ print_history() {
     return 0
   fi
 
+  if [[ -n "${query}" ]]
+  then
+    listing="$(
+      awk -F '\t' -v q="${query}" 'index(tolower($5), tolower(q)) > 0' <<< "${listing}"
+    )"
+    if [[ -z "${listing}" ]]
+    then
+      log_warn "No printed label matches '${query}'."
+      return 1
+    fi
+  fi
+
   awk -F '\t' '{ printf "%3s  %s  %-7s %5s  %s\n", $1, $2, $3, $4, $5 }' <<< "${listing}"
+}
+
+show_history_entry() {
+  local history_dir="$1"
+  local selector="$2"
+  local meta_file
+  local image
+
+  meta_file="$(select_history_entry "${history_dir}" "${selector}")" || return 1
+  image="${meta_file%.meta}.png"
+
+  sed -n 's/^\(description\|mode\|prints\|host\)=/\1: /p' "${meta_file}"
+  printf 'first: %s\n' "$(date -d "@$(history_meta_get "${meta_file}" first)" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  printf 'last: %s\n' "$(date -d "@$(history_meta_get "${meta_file}" last)" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  printf 'image: %s\n' "${image}"
+
+  if [[ -t 1 && -f "${image}" ]]
+  then
+    printf '\n'
+    if can_preview_with_kitty
+    then
+      kitten icat --stdin=no --transfer-mode=detect --align=left "${image}"
+    elif command -v timg >/dev/null 2>&1
+    then
+      render_terminal_image_with_timg timg "${image}"
+    fi
+  fi
+}
+
+history_usage() {
+  cat <<EOF
+Usage:
+  $(basename "$0") history [list|ls] [QUERY]   List printed labels, most recent first
+  $(basename "$0") history show [N|QUERY]      Show one label (details and image)
+  $(basename "$0") reprint [N|QUERY] [options] Print a label from the history again
+
+Options:
+      --history-dir D  History directory, overrides PRINTLABEL_HISTORY_DIR
+
+N is the number from the list (1 is the most recent), QUERY matches the
+label name. Without a selector, show and reprint pick with fzf.
+EOF
+}
+
+history_command() {
+  local history_dir_override=""
+  local action=""
+  local -a args=()
+  local history_dir
+
+  while [[ $# -gt 0 ]]
+  do
+    case "$1" in
+      -h|--help)
+        history_usage
+        return 0
+        ;;
+      --history-dir)
+        if [[ -z "${2:-}" ]]
+        then
+          echo "Missing directory after --history-dir." >&2
+          return 2
+        fi
+        history_dir_override="$2"
+        shift 2
+        ;;
+      *)
+        if [[ -z "${action}" ]]
+        then
+          case "$1" in
+            list|ls|show)
+              action="$1"
+              shift
+              continue
+              ;;
+          esac
+          action="list"
+        fi
+        args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#args[@]} -gt 1 ]]
+  then
+    history_usage >&2
+    return 2
+  fi
+
+  history_dir="$(printlabel_history_dir "${history_dir_override}")" || return 1
+  case "${action:-list}" in
+    list|ls)
+      print_history "${history_dir}" "${args[0]:-}"
+      ;;
+    show)
+      show_history_entry "${history_dir}" "${args[0]:-}"
+      ;;
+  esac
 }
 
 print_history_fzf_preview() {
@@ -1845,6 +1963,19 @@ main() {
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   init_color_support
 
+  # Subcommands; print the word itself as a label with: -- history
+  case "${1:-}" in
+    history)
+      shift
+      history_command "$@"
+      return $?
+      ;;
+    reprint)
+      shift
+      set -- --reprint "$@"
+      ;;
+  esac
+
   while [[ -n "${1:-}" ]]
   do
     case "$1" in
@@ -2036,6 +2167,10 @@ main() {
       --invert)
         invert_mode=1
         shift
+        ;;
+      --)
+        shift
+        break
         ;;
       *)
         break
