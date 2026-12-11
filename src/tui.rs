@@ -1761,7 +1761,11 @@ fn viewer(clients: &str, window: &str, tmux_sixel: bool) -> Option<Viewer> {
             }
             let field = |i: usize| rest.get(i).copied().unwrap_or("");
             let (termname, termtype, features) = (field(0), field(1), field(2));
-            let graphics = if termtype.starts_with("kitty") || termname.contains("kitty") {
+            // tmux learns the type from XTVERSION. TermuxPP draws kitty Unicode placeholders.
+            let kitty = ["kitty", "TermuxPP"]
+                .iter()
+                .any(|t| termtype.starts_with(t));
+            let graphics = if kitty || termname.contains("kitty") {
                 Graphics::Kitty
             } else if tmux_sixel && features.split(',').any(|f| f == "sixel") {
                 Graphics::Sixel
@@ -1854,6 +1858,11 @@ mod tests {
             Some(Graphics::Kitty)
         );
         assert_eq!(viewer(clients, "@3", true), None);
+        let termuxpp = "100\t@1\t16\t33\txterm-256color\tTermuxPP(0.119.0)\tRGB,sixel\n";
+        assert_eq!(
+            viewer(termuxpp, "@1", true).map(|v| v.graphics),
+            Some(Graphics::Kitty)
+        );
         // Older tmux without cell sizes reports empty or zero fields.
         assert_eq!(viewer("100\t@1\t\t\n200\t@1\t0\t0\n", "@1", true), None);
     }
