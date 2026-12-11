@@ -1,7 +1,29 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "labels": [
+    "dependencies"
+  ],
   "extends": [
     "github>pschmitt/ci-workflows//renovate/automerge-non-major",
-    "config:recommended"
-  ]
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "matchPackageNames": [
+        "pschmitt/ci-workflows"
+      ],
+      "pinDigests": false,
+      "description": "The shared reusable workflows are first-party and deliberately track main."
+    }
+  ],
+  "nix": {
+    "enabled": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "on monday"
+    ]
+  }
 }

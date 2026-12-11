@@ -1,9 +1,10 @@
 {
-  description = "Brother P-Touch Cube printlabel wrapper";
+  description = "Print text, cable, QR code, image and NetBox labels on a Brother P-touch Cube";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    crane.url = "github:ipetkov/crane";
     nbx = {
       url = "github:pschmitt/nbx";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -16,6 +17,7 @@
       self,
       nixpkgs,
       flake-utils,
+      crane,
       nbx,
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -24,68 +26,71 @@
         pkgs = import nixpkgs {
           inherit system;
         };
+        inherit (pkgs) lib;
+
+        craneLib = crane.mkLib pkgs;
 
         version =
           let
             rev = self.shortRev or (self.dirtyShortRev or "unknown-dirty");
           in
-          "${pkgs.lib.substring 0 8 self.lastModifiedDate}-${rev}";
+          "${lib.substring 0 8 self.lastModifiedDate}-${rev}";
 
         nbxPkg = nbx.packages.${system}.default;
 
         fontDir = "${pkgs.dejavu_fonts}/share/fonts/truetype";
 
-        printlabel = pkgs.rustPlatform.buildRustPackage {
+        commonArgs = {
           pname = "printlabel";
           inherit version;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./src
-            ];
-          };
-          cargoLock.lockFile = ./Cargo.lock;
-
-          nativeBuildInputs = [
-            pkgs.installShellFiles
-            pkgs.makeWrapper
-          ];
-
+          src = craneLib.cleanCargoSource ./.;
+          strictDeps = true;
           env.PRINTLABEL_VERSION = version;
-
-          preCheck = ''
-            export PRINTLABEL_FONT_DIR=${fontDir}
-          '';
-
-          postInstall =
-            pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-              installShellCompletion --cmd printlabel \
-                --bash <(COMPLETE=bash $out/bin/printlabel) \
-                --fish <(COMPLETE=fish $out/bin/printlabel) \
-                --zsh <(COMPLETE=zsh $out/bin/printlabel)
-            ''
-            + ''
-              wrapProgram "$out/bin/printlabel" \
-                --prefix PATH : ${
-                  pkgs.lib.makeBinPath [
-                    pkgs.bluez
-                    pkgs.fontconfig
-                    pkgs.fzf
-                    nbxPkg
-                  ]
-                } \
-                --set-default PRINTLABEL_FONT_DIR ${fontDir}
-            '';
-
-          meta = {
-            description = "Print text, cable, QR code, image and NetBox labels on a Brother P-touch Cube";
-            homepage = "https://github.com/pschmitt/printlabel";
-            platforms = pkgs.lib.platforms.linux;
-            mainProgram = "printlabel";
-          };
+          # The rendering tests need the fonts the package ships with.
+          PRINTLABEL_FONT_DIR = fontDir;
         };
+
+        # Dependencies alone, so a source change rebuilds only printlabel.
+        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+        printlabel = craneLib.buildPackage (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+
+            nativeBuildInputs = [
+              pkgs.installShellFiles
+              pkgs.makeWrapper
+            ];
+
+            postInstall =
+              lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+                installShellCompletion --cmd printlabel \
+                  --bash <(COMPLETE=bash $out/bin/printlabel) \
+                  --fish <(COMPLETE=fish $out/bin/printlabel) \
+                  --zsh <(COMPLETE=zsh $out/bin/printlabel)
+              ''
+              + ''
+                wrapProgram "$out/bin/printlabel" \
+                  --prefix PATH : ${
+                    lib.makeBinPath [
+                      pkgs.bluez
+                      pkgs.fontconfig
+                      pkgs.fzf
+                      nbxPkg
+                    ]
+                  } \
+                  --set-default PRINTLABEL_FONT_DIR ${fontDir}
+              '';
+
+            meta = {
+              description = "Print text, cable, QR code, image and NetBox labels on a Brother P-touch Cube";
+              homepage = "https://github.com/pschmitt/printlabel";
+              platforms = lib.platforms.linux;
+              mainProgram = "printlabel";
+            };
+          }
+        );
       in
       {
         packages.default = printlabel;
@@ -96,17 +101,26 @@
           program = "${printlabel}/bin/printlabel";
         };
 
-        devShells.default = pkgs.mkShell {
-          inputsFrom = [ printlabel ];
+        checks = {
+          inherit printlabel;
+          clippy = craneLib.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+            }
+          );
+          fmt = craneLib.cargoFmt { inherit (commonArgs) pname version src; };
+        };
+
+        devShells.default = craneLib.devShell {
+          checks = self.checks.${system};
           packages = [
             pkgs.bluez
-            pkgs.cargo
-            pkgs.clippy
+            pkgs.fontconfig
             pkgs.fzf
             nbxPkg
             pkgs.rust-analyzer
-            pkgs.rustc
-            pkgs.rustfmt
           ];
           PRINTLABEL_FONT_DIR = fontDir;
         };
