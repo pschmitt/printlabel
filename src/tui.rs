@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::{DefaultTerminal, Frame};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, StatefulImage};
 use serde_json::Value;
@@ -316,7 +316,11 @@ struct App {
 
 pub fn run(args: &TuiArgs) -> Result<()> {
     let mut terminal = ratatui::init();
-    let picker = with_viewer_cell_size(picker());
+    let picker = match tmux_viewer() {
+        // tmux knows the viewer: no need to ask the terminal.
+        Some(_) => with_viewer(Picker::from_fontsize((10, 20))),
+        None => picker(),
+    };
     let mut stdout = std::io::stdout();
     let _ = ratatui::crossterm::execute!(stdout, EnableMouseCapture);
     // Tell Ctrl-H from Backspace where the terminal can (kitty keyboard
@@ -409,7 +413,10 @@ impl App {
             terminal.autoresize()?;
             if cell_checked_at.elapsed() >= CELL_CHECK_INTERVAL {
                 cell_checked_at = Instant::now();
-                self.check_cell_size();
+                if self.check_viewer() {
+                    // Drop images drawn with the old protocol.
+                    terminal.clear()?;
+                }
             }
             terminal.draw(|frame| self.draw(frame))?;
             if event::poll(Duration::from_millis(100))? {
@@ -444,13 +451,20 @@ impl App {
 
     /// Re-encode every image when the viewing tmux client's cell size
     /// changed: images are encoded for one cell size.
-    fn check_cell_size(&mut self) {
-        let updated = with_viewer_cell_size(self.picker.clone());
-        if updated.font_size() != self.picker.font_size() {
+    /// Re-encode every image when another tmux client (cell size or image
+    /// protocol) looks at the pane. Returns whether anything changed.
+    fn check_viewer(&mut self) -> bool {
+        let updated = with_viewer(self.picker.clone());
+        let changed = updated.font_size() != self.picker.font_size()
+            || updated.protocol_type() != self.picker.protocol_type();
+        if changed {
             self.picker = updated;
             self.entry_protos.clear();
+            self.device_proto = None;
+            self.device_key = None;
             self.refresh_preview();
         }
+        changed
     }
 
     // ---- state ----------------------------------------------------------
@@ -1617,7 +1631,7 @@ fn picker() -> Picker {
         || std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
     if kitty {
         let mut picker = Picker::from_fontsize(ioctl_cell_size().unwrap_or((10, 20)));
-        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        picker.set_protocol_type(ProtocolType::Kitty);
         return picker;
     }
     Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((10, 20)))
@@ -1640,24 +1654,68 @@ fn ioctl_cell_size() -> Option<(u16, u16)> {
 /// How often to re-check the viewing tmux client's cell size.
 const CELL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Inside tmux the cell-size query is answered with some client's size, which
-/// is wrong when clients with different fonts or DPI share the session: kitty
-/// then draws images too large and crops them. Use the cell size of the client
-/// actually looking at this pane.
-fn with_viewer_cell_size(picker: Picker) -> Picker {
-    let Some(cell) = tmux_viewer_cell_size() else {
+/// What the tmux client looking at this pane can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Graphics {
+    Kitty,
+    Sixel,
+    Blocks,
+}
+
+/// The tmux client viewing this pane: its cell size and image support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewer {
+    cell: (u16, u16),
+    graphics: Graphics,
+}
+
+/// A picker for the tmux client actually looking at this pane, which may be a
+/// different terminal than the one the session was started in: a kitty window
+/// on the desktop and a sixel terminal on a phone, with different cell sizes.
+/// Outside tmux, or when tmux cannot tell, `picker` stays as it is.
+fn with_viewer(picker: Picker) -> Picker {
+    let Some(viewer) = tmux_viewer() else {
         return picker;
     };
-    if cell == picker.font_size() {
+    let protocol = match viewer.graphics {
+        Graphics::Kitty => ProtocolType::Kitty,
+        Graphics::Sixel => ProtocolType::Sixel,
+        Graphics::Blocks => ProtocolType::Halfblocks,
+    };
+    if viewer.cell == picker.font_size() && protocol == picker.protocol_type() {
         return picker;
     }
-    let protocol = picker.protocol_type();
-    let mut updated = Picker::from_fontsize(cell);
+    let mut updated = if viewer.graphics == Graphics::Sixel {
+        untmuxed_picker(viewer.cell)
+    } else {
+        Picker::from_fontsize(viewer.cell)
+    };
     updated.set_protocol_type(protocol);
     updated
 }
 
-fn tmux_viewer_cell_size() -> Option<(u16, u16)> {
+/// A picker that does not wrap its output in tmux passthrough. tmux 3.4+ draws
+/// plain sixel itself, for each client that supports it; passthrough would
+/// send it unpositioned to every client. ratatui-image only decides this from
+/// TERM and TERM_PROGRAM, so hide them while it looks.
+fn untmuxed_picker(cell: (u16, u16)) -> Picker {
+    let term = std::env::var_os("TERM");
+    let term_program = std::env::var_os("TERM_PROGRAM");
+    // Rust's env lock orders this with our own reads and process spawns.
+    std::env::set_var("TERM", "xterm-256color");
+    std::env::remove_var("TERM_PROGRAM");
+    let picker = Picker::from_fontsize(cell);
+    match term {
+        Some(term) => std::env::set_var("TERM", term),
+        None => std::env::remove_var("TERM"),
+    }
+    if let Some(term_program) = term_program {
+        std::env::set_var("TERM_PROGRAM", term_program);
+    }
+    picker
+}
+
+fn tmux_viewer() -> Option<Viewer> {
     std::env::var_os("TMUX")?;
     let pane = std::env::var("TMUX_PANE").ok()?;
     let tmux = |args: &[&str]| {
@@ -1670,31 +1728,54 @@ fn tmux_viewer_cell_size() -> Option<(u16, u16)> {
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
     };
-    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"])?;
+    let window = tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{window_id}\t#{sixel_support}",
+    ])?;
+    let (window, sixel_support) = window.trim().split_once('\t')?;
     let clients = tmux(&[
         "list-clients",
         "-F",
-        "#{client_activity}\t#{window_id}\t#{client_cell_width}\t#{client_cell_height}",
+        "#{client_activity}\t#{window_id}\t#{client_cell_width}\t#{client_cell_height}\t#{client_termname}\t#{client_termtype}\t#{client_termfeatures}",
     ])?;
-    viewer_cell_size(&clients, window.trim())
+    viewer(&clients, window, sixel_support == "1")
 }
 
-/// Cell size of the most recently active client viewing `window`, from
-/// `list-clients` output (activity, window id, cell width, cell height).
-fn viewer_cell_size(clients: &str, window: &str) -> Option<(u16, u16)> {
+/// The most recently active client viewing `window`, from `list-clients`
+/// output (activity, window id, cell width and height, terminal name, type
+/// and features). Sixel needs tmux built with it (`sixel_support`).
+fn viewer(clients: &str, window: &str, tmux_sixel: bool) -> Option<Viewer> {
     clients
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
-            let [activity, window_id, width, height] = fields[..] else {
+            let [activity, window_id, width, height, rest @ ..] = &fields[..] else {
                 return None;
             };
             let (width, height): (u16, u16) = (width.parse().ok()?, height.parse().ok()?);
-            (window_id == window && width > 0 && height > 0)
-                .then_some((activity.parse::<u64>().ok()?, (width, height)))
+            if *window_id != window || width == 0 || height == 0 {
+                return None;
+            }
+            let field = |i: usize| rest.get(i).copied().unwrap_or("");
+            let (termname, termtype, features) = (field(0), field(1), field(2));
+            let graphics = if termtype.starts_with("kitty") || termname.contains("kitty") {
+                Graphics::Kitty
+            } else if tmux_sixel && features.split(',').any(|f| f == "sixel") {
+                Graphics::Sixel
+            } else {
+                Graphics::Blocks
+            };
+            let viewer = Viewer {
+                cell: (width, height),
+                graphics,
+            };
+            Some((activity.parse::<u64>().ok()?, viewer))
         })
         .max_by_key(|(activity, _)| *activity)
-        .map(|(_, cell)| cell)
+        .map(|(_, viewer)| viewer)
 }
 
 /// Swallows late terminal replies that crossterm hands over as keystrokes.
@@ -1752,11 +1833,28 @@ mod tests {
     }
 
     #[test]
-    fn cell_size_comes_from_the_active_viewer() {
-        let clients = "100\t@1\t19\t39\n200\t@1\t12\t24\n300\t@2\t8\t16\n";
-        assert_eq!(viewer_cell_size(clients, "@1"), Some((12, 24)));
-        assert_eq!(viewer_cell_size(clients, "@2"), Some((8, 16)));
-        assert_eq!(viewer_cell_size(clients, "@3"), None);
-        assert_eq!(viewer_cell_size("100\t@1\t\t\n200\t@1\t0\t0\n", "@1"), None);
+    fn the_active_viewer_decides() {
+        let clients = "\
+100\t@1\t19\t39\tscreen-256color\tkitty(0.51.1)\tRGB,sync
+200\t@1\t16\t33\txterm-256color\t\tRGB,sixel,sync
+300\t@2\t12\t24\txterm-kitty\t\tRGB
+";
+        let phone = Viewer {
+            cell: (16, 33),
+            graphics: Graphics::Sixel,
+        };
+        assert_eq!(viewer(clients, "@1", true), Some(phone));
+        // tmux without sixel support falls back to blocks.
+        assert_eq!(
+            viewer(clients, "@1", false).map(|v| v.graphics),
+            Some(Graphics::Blocks)
+        );
+        assert_eq!(
+            viewer(clients, "@2", true).map(|v| v.graphics),
+            Some(Graphics::Kitty)
+        );
+        assert_eq!(viewer(clients, "@3", true), None);
+        // Older tmux without cell sizes reports empty or zero fields.
+        assert_eq!(viewer("100\t@1\t\t\n200\t@1\t0\t0\n", "@1", true), None);
     }
 }

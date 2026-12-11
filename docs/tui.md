@@ -11,8 +11,10 @@ NetBox labels with a live preview. Printing, printer status and NetBox
 searches run in the background.
 
 Images show in kitty graphics, sixel or iTerm when the terminal supports
-them, else in half blocks. Inside tmux, images are sized for the client
-that is looking at the pane. In NetBox mode the preview also shows the
+them, else in half blocks. Inside tmux, the client looking at the pane
+decides: kitty graphics for a kitty client, sixel (drawn by tmux 3.4+) for
+a client with sixel support, half blocks otherwise, sized for that client's
+cells. Switching clients switches the images. In NetBox mode the preview also shows the
 object's details and, for devices, the device type picture.
 
 The mouse works too: click a tab, a history entry, a form field or a value
