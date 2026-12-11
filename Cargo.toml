@@ -1,0 +1,29 @@
+[package]
+name = "printlabel"
+version = "0.2.0"
+edition = "2021"
+description = "Print text, cable, QR code, image and NetBox labels on a Brother P-touch Cube"
+license = "MIT"
+repository = "https://github.com/pschmitt/printlabel"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+clap_complete = { version = "4.5", features = ["unstable-dynamic"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+qrcode = { version = "0.14", default-features = false }
+ratatui = "0.29"
+ratatui-image = "8"
+resvg = { version = "0.45", default-features = false }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "2"
+viuer = "0.9"
+
+[profile.release]
+lto = "thin"
+strip = true

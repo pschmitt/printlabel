@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>printlabel</title>
+  <!-- the label printer: a rounded cube -->
+  <rect x="4" y="28" width="64" height="72" rx="14" fill="#2b3240"/>
+  <path d="M4 42 Q4 28 18 28 H54 Q68 28 68 42 V46 H4 Z" fill="#3e4860"/>
+  <circle cx="34" cy="76" r="10" fill="#1d2230"/>
+  <circle cx="34" cy="76" r="4.5" fill="#00b4d8"/>
+  <!-- the tape coming out of the slot -->
+  <rect x="62" y="48" width="64" height="36" rx="5" fill="#fff" stroke="#2b3240" stroke-width="3"/>
+  <rect x="62" y="48" width="8" height="36" fill="#1d2230"/>
+  <!-- printed: a cable icon and a line of text -->
+  <rect x="78" y="57" width="16" height="18" rx="4" fill="#00b4d8"/>
+  <rect x="99" y="58" width="20" height="6" rx="3" fill="#2b3240"/>
+  <rect x="99" y="68" width="13" height="6" rx="3" fill="#2b3240"/>
+</svg>

@@ -33,62 +33,56 @@
 
         nbxPkg = nbx.packages.${system}.default;
 
-        python = pkgs.python3.withPackages (
-          ps: with ps; [
-            pillow
-            pybluez
-          ]
-        );
+        fontDir = "${pkgs.dejavu_fonts}/share/fonts/truetype";
 
-        printlabel = pkgs.stdenvNoCC.mkDerivation {
+        printlabel = pkgs.rustPlatform.buildRustPackage {
           pname = "printlabel";
           inherit version;
-          src = ./.;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+            ];
+          };
+          cargoLock.lockFile = ./Cargo.lock;
 
           nativeBuildInputs = [
+            pkgs.installShellFiles
             pkgs.makeWrapper
           ];
 
-          installPhase = ''
-            runHook preInstall
+          env.PRINTLABEL_VERSION = version;
 
-            mkdir -p "$out/bin" "$out/libexec/printlabel"
-            cp labelmaker.py "$out/libexec/printlabel/"
-            cp labelmaker_encode.py "$out/libexec/printlabel/"
-            cp packbits.py "$out/libexec/printlabel/"
-            cp ptcbp.py "$out/libexec/printlabel/"
-            cp ptstatus.py "$out/libexec/printlabel/"
-            cp printlabel "$out/libexec/printlabel/"
-            chmod +x "$out/libexec/printlabel/printlabel"
-
-            makeWrapper "$out/libexec/printlabel/printlabel" "$out/bin/printlabel" \
-              --prefix PATH : ${
-                pkgs.lib.makeBinPath [
-                  pkgs.bluez
-                  pkgs.curl
-                  pkgs.fontconfig
-                  pkgs.fzf
-                  pkgs.imagemagick
-                  pkgs.jq
-                  pkgs.kitty
-                  nbxPkg
-                  pkgs.qrencode
-                  pkgs.timg
-                  python
-                ]
-              } \
-              --set PYTHONPATH "$out/libexec/printlabel" \
-              --set PRINTLABEL_VERSION "${version}" \
-              --set-default PRINTLABEL_QR_SIZE 64 \
-              --set-default PYTHONNOUSERSITE 1
-
-            runHook postInstall
+          preCheck = ''
+            export PRINTLABEL_FONT_DIR=${fontDir}
           '';
 
-          meta = with pkgs.lib; {
-            description = "CLI wrapper for printing text, images, and QR codes to Brother P-Touch Cube printers";
-            license = licenses.mit;
-            platforms = platforms.linux;
+          postInstall =
+            pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+              installShellCompletion --cmd printlabel \
+                --bash <(COMPLETE=bash $out/bin/printlabel) \
+                --fish <(COMPLETE=fish $out/bin/printlabel) \
+                --zsh <(COMPLETE=zsh $out/bin/printlabel)
+            ''
+            + ''
+              wrapProgram "$out/bin/printlabel" \
+                --prefix PATH : ${
+                  pkgs.lib.makeBinPath [
+                    pkgs.bluez
+                    pkgs.fontconfig
+                    pkgs.fzf
+                    nbxPkg
+                  ]
+                } \
+                --set-default PRINTLABEL_FONT_DIR ${fontDir}
+            '';
+
+          meta = {
+            description = "Print text, cable, QR code, image and NetBox labels on a Brother P-touch Cube";
+            homepage = "https://github.com/pschmitt/printlabel";
+            platforms = pkgs.lib.platforms.linux;
             mainProgram = "printlabel";
           };
         };
@@ -103,20 +97,18 @@
         };
 
         devShells.default = pkgs.mkShell {
+          inputsFrom = [ printlabel ];
           packages = [
             pkgs.bluez
-            pkgs.curl
-            pkgs.fontconfig
+            pkgs.cargo
+            pkgs.clippy
             pkgs.fzf
-            pkgs.imagemagick
-            pkgs.jq
-            pkgs.kitty
             nbxPkg
-            pkgs.qrencode
-            pkgs.shellcheck
-            pkgs.timg
-            python
+            pkgs.rust-analyzer
+            pkgs.rustc
+            pkgs.rustfmt
           ];
+          PRINTLABEL_FONT_DIR = fontDir;
         };
       }
     );
