@@ -198,6 +198,16 @@ impl Status {
             .collect()
     }
 
+    /// The colours of the loaded tape, as RGB (text, tape), when known.
+    pub fn tape_colors(&self) -> Option<([u8; 3], [u8; 3])> {
+        if self.tape_type == 0 {
+            return None;
+        }
+        let text = color_rgb(lookup(TAPE_FOREGROUND, self.tape_foreground))?;
+        let tape = color_rgb(lookup(TAPE_BACKGROUND, self.tape_background))?;
+        Some((text, tape))
+    }
+
     /// Short tape description, e.g. "12 mm, black on White (Flex ID)".
     pub fn tape_summary(&self) -> String {
         if self.tape_type == 0 {
@@ -271,6 +281,31 @@ impl fmt::Display for Status {
     }
 }
 
+/// An approximate RGB colour for a tape or text colour name.
+fn color_rgb(name: &str) -> Option<[u8; 3]> {
+    let name = name.to_ascii_lowercase();
+    [
+        ("clear", [0xe4, 0xe8, 0xea]),
+        ("fluorescent orange", [0xff, 0x8a, 0x2a]),
+        ("fluorescent yellow", [0xe8, 0xff, 0x30]),
+        ("berry pink", [0xd9, 0x4f, 0x86]),
+        ("pink", [0xf4, 0xa6, 0xc0]),
+        ("light gray", [0xc8, 0xc8, 0xc8]),
+        ("lime green", [0x9c, 0xd3, 0x3c]),
+        ("silver", [0xbc, 0xbe, 0xc0]),
+        ("gold", [0xc9, 0xa2, 0x27]),
+        ("white", [0xff, 0xff, 0xff]),
+        ("black", [0x14, 0x14, 0x14]),
+        ("red", [0xc8, 0x2a, 0x2a]),
+        ("blue", [0x1f, 0x5f, 0xbf]),
+        ("yellow", [0xf5, 0xd5, 0x00]),
+        ("green", [0x2e, 0x8b, 0x46]),
+    ]
+    .into_iter()
+    .find(|(needle, _)| name.contains(needle))
+    .map(|(_, rgb)| rgb)
+}
+
 fn lookup(table: &[(u8, &'static str)], code: u8) -> &'static str {
     table
         .iter()
@@ -317,6 +352,7 @@ const TAPE_TYPES: &[(u8, &str)] = &[
     (0x01, "Laminated (TZexxx)"),
     (0x03, "Non-laminated (TZeNxxx)"),
     (0x11, "Heat shrink tube (HSexxx)"),
+    (0x14, "Flexible ID tape (TZeFXxxx)"),
     (0x4a, "Continuous tape"),
     (0x4b, "Die-cut labels"),
     (0xff, "Unsupported"),
@@ -450,5 +486,21 @@ mod tests {
         assert!(text.contains("Phase: Printing (0x10000)"));
         assert!(text.contains("Tape background: White (Flex ID) (0x90)"));
         assert_eq!(status.tape_summary(), "12 mm, black on White (Flex ID)");
+    }
+
+    #[test]
+    fn knows_tape_colours() {
+        let mut raw = [0u8; STATUS_LEN];
+        raw[0..4].copy_from_slice(b"\x80\x20B0");
+        raw[10] = 12;
+        raw[11] = 0x14;
+        raw[24] = 0x90;
+        raw[25] = 0x08;
+        let status = Status::parse(&raw).unwrap();
+        assert_eq!(
+            status.tape_colors(),
+            Some(([0x14, 0x14, 0x14], [0xff, 0xff, 0xff]))
+        );
+        assert!(status.to_string().contains("Flexible ID tape"));
     }
 }

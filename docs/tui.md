@@ -12,10 +12,19 @@ searches run in the background.
 
 Images show in kitty graphics, sixel or iTerm when the terminal supports
 them, else in half blocks. Inside tmux, the client looking at the pane
-decides: kitty graphics for kitty and TermuxPP clients, sixel (drawn by tmux 3.4+) for
-a client with sixel support, half blocks otherwise, sized for that client's
-cells. Switching clients switches the images. In NetBox mode the preview also shows the
-object's details and, for devices, the device type picture.
+decides: kitty graphics for kitty and TermuxPP clients, sixel (drawn by
+tmux 3.4+) for a client with sixel support, half blocks otherwise. Kitty
+images are sized in cells, so a kitty window and a phone attached to the
+same session both show them right. In NetBox mode the preview also shows
+the object's details and, for devices, the device type picture.
+
+Once the printer has reported its tape (when printing, or with `Ctrl-S`),
+previews show the label in the tape's colours.
+
+Every print from the form stores its recipe (type, fields and toggles) with
+the label: `e` in the history opens it in the form to change and print it.
+The form starts with the settings of the last print (type, icon, sizes,
+font and toggles), kept in `$XDG_STATE_HOME/printlabel/last-settings.json`.
 
 The mouse works too: click a tab, a history entry, a form field or a value
 to change it, double-click to print, and scroll lists with the wheel.
@@ -33,6 +42,7 @@ to go missing.
 | History | `Enter` `p` | Print again |
 | History | `+` `-` | Number of copies |
 | History | `/` | Filter by name |
+| History | `e` | Edit: open the label in the form |
 | History | `r` `d` | Rename, delete |
 | History | `n` `Tab` | New label |
 | History | `s` | Printer status |

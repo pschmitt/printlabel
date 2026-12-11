@@ -145,6 +145,17 @@ enum Mode {
 impl Mode {
     const ALL: [Mode; 5] = [Mode::Text, Mode::Cable, Mode::Qr, Mode::Image, Mode::Netbox];
 
+    /// The name in recipes.
+    fn key(self) -> &'static str {
+        match self {
+            Mode::Text => "text",
+            Mode::Cable => "cable",
+            Mode::Qr => "qr",
+            Mode::Image => "image",
+            Mode::Netbox => "netbox",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Mode::Text => "Text",
@@ -179,6 +190,64 @@ enum Field {
 }
 
 impl Field {
+    /// The fields a recipe keeps (the NetBox results are kept as the object).
+    const STORED: [Field; 16] = [
+        Field::Text,
+        Field::Icon,
+        Field::Wrap,
+        Field::FontSize,
+        Field::QrData,
+        Field::QrText,
+        Field::QrSize,
+        Field::Black,
+        Field::ImagePath,
+        Field::Raw,
+        Field::NetboxQuery,
+        Field::Long,
+        Field::Vertical,
+        Field::Font,
+        Field::Invert,
+        Field::Count,
+    ];
+
+    /// The name in recipes.
+    fn key(self) -> &'static str {
+        match self {
+            Field::Mode => "type",
+            Field::Text => "text",
+            Field::Icon => "icon",
+            Field::Wrap => "wrap",
+            Field::FontSize => "font_size",
+            Field::QrData => "qr_data",
+            Field::QrText => "qr_text",
+            Field::QrSize => "qr_size",
+            Field::Black => "black",
+            Field::ImagePath => "image",
+            Field::Raw => "raw",
+            Field::NetboxQuery => "netbox_query",
+            Field::NetboxResults => "netbox_results",
+            Field::Long => "long",
+            Field::Vertical => "vertical",
+            Field::Font => "font",
+            Field::Invert => "invert",
+            Field::Count => "count",
+        }
+    }
+
+    /// What a label says rather than how it looks: not carried over as a
+    /// setting from the last print.
+    fn is_content(self) -> bool {
+        matches!(
+            self,
+            Field::Text
+                | Field::QrData
+                | Field::QrText
+                | Field::ImagePath
+                | Field::NetboxQuery
+                | Field::Count
+        )
+    }
+
     fn label(self) -> &'static str {
         match self {
             Field::Mode => "Type",
@@ -256,7 +325,8 @@ fn fields(mode: Mode) -> Vec<Field> {
 enum Msg {
     Log(String),
     Progress(usize, usize),
-    Tape(String),
+    /// The loaded tape: a description and its colours (text, tape).
+    Tape(String, Option<([u8; 3], [u8; 3])>),
     PrintDone(Result<(), String>),
     NetboxResults(Result<Vec<Value>, String>),
     DeviceImage(String, Option<PathBuf>),
@@ -301,6 +371,8 @@ struct App {
     status: String,
     progress: Option<(usize, usize)>,
     tape: Option<String>,
+    /// The loaded tape's colours (text, tape), to show previews in.
+    tape_colors: Option<([u8; 3], [u8; 3])>,
     busy: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -388,6 +460,7 @@ impl App {
             status: String::new(),
             progress: None,
             tape: None,
+            tape_colors: None,
             busy: false,
             tx,
             rx,
@@ -401,6 +474,14 @@ impl App {
             last_click: None,
         };
         app.reload_history();
+        // The settings of the last print, but not what it said; --font wins.
+        if let Some(settings) = load_settings() {
+            app.apply_recipe(&settings, false);
+            if let Some(font) = app.args.font.clone() {
+                app.inputs.insert(Field::Font, Input::new(&font));
+                app.reload_fonts();
+            }
+        }
         if app.entries.is_empty() {
             app.tab = Tab::Compose;
         }
@@ -458,6 +539,112 @@ impl App {
         self.entry_protos.clear();
         kitty::flush(terminal.backend_mut())?;
         Ok(())
+    }
+
+    /// How the label in the form is made, to store with its print.
+    fn recipe(&self) -> Value {
+        let fields: serde_json::Map<String, Value> = Field::STORED
+            .iter()
+            .filter(|field| field.is_input())
+            .map(|field| (field.key().to_string(), Value::from(self.input(*field))))
+            .collect();
+        let toggles: Vec<&str> = Field::STORED
+            .iter()
+            .filter(|field| self.toggles.contains(field))
+            .map(|field| field.key())
+            .collect();
+        let mut recipe = serde_json::json!({
+            "type": self.mode.key(),
+            "icon": icons::NAMES[self.icon],
+            "fields": fields,
+            "toggles": toggles,
+        });
+        if self.mode == Mode::Netbox {
+            if let Some(object) = self
+                .netbox_list
+                .selected()
+                .and_then(|i| self.netbox_results.get(i))
+            {
+                recipe["netbox"] = object.clone();
+            }
+        }
+        recipe
+    }
+
+    /// Fill the form from a recipe: all of it, or (`content` false) only
+    /// the settings, not what the label says.
+    fn apply_recipe(&mut self, recipe: &Value, content: bool) {
+        if let Some(mode) = Mode::ALL
+            .into_iter()
+            .find(|mode| recipe["type"].as_str() == Some(mode.key()))
+        {
+            self.mode = mode;
+        }
+        if let Some(icon) = recipe["icon"].as_str() {
+            if let Some(index) = icons::NAMES.iter().position(|name| *name == icon) {
+                self.icon = index;
+            }
+        }
+        for field in Field::STORED {
+            if !field.is_input() || (field.is_content() && !content) {
+                continue;
+            }
+            if let Some(value) = recipe["fields"][field.key()].as_str() {
+                self.inputs.insert(field, Input::new(value));
+            }
+        }
+        if let Some(toggles) = recipe["toggles"].as_array() {
+            self.toggles = Field::STORED
+                .into_iter()
+                .filter(|field| field.is_toggle())
+                .filter(|field| toggles.iter().any(|t| t.as_str() == Some(field.key())))
+                .collect();
+        }
+        if content && self.mode == Mode::Netbox {
+            self.netbox_results = if recipe["netbox"].is_object() {
+                vec![recipe["netbox"].clone()]
+            } else {
+                Vec::new()
+            };
+            self.netbox_list
+                .select((!self.netbox_results.is_empty()).then_some(0));
+        }
+        self.focus = 1;
+        self.reload_fonts();
+        self.refresh_preview();
+    }
+
+    /// Open the selected history label in the form, to change and print it.
+    fn edit_selected(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let recipe = entry
+            .recipe
+            .as_deref()
+            .and_then(|recipe| serde_json::from_str::<Value>(recipe).ok());
+        match recipe {
+            Some(recipe) => {
+                self.apply_recipe(&recipe, true);
+                self.tab = Tab::Compose;
+                self.status = format!("Editing {}", entry.description);
+            }
+            None => {
+                self.status = format!(
+                    "{} has no recipe (printed before printlabel stored them).",
+                    entry.description
+                )
+            }
+        }
+    }
+
+    /// A label as it looks on the loaded tape, framed for the preview.
+    fn on_tape(&self, image: &image::DynamicImage) -> image::DynamicImage {
+        let framed = padded(image);
+        match self.tape_colors {
+            Some((text, tape)) => tinted(&framed, text, tape),
+            None => framed,
+        }
     }
 
     /// An image for the current protocol: kitty draws it with Unicode
@@ -676,14 +863,14 @@ impl App {
                 if let Err(err) = raster::raster_lines(&label.image, label.raw) {
                     self.preview_error = Some(format!("{err:#}"));
                 }
-                self.preview_proto = Some(self.new_pic(padded(&label.image)));
+                self.preview_proto = Some(self.new_pic(self.on_tape(&label.image)));
                 self.preview = Some(label);
             }
             Err(err) => self.preview_error = Some(format!("{err:#}")),
         }
     }
 
-    fn print(&mut self, label: Label, count: u32) {
+    fn print(&mut self, label: Label, count: u32, recipe: Option<String>) {
         if self.busy {
             self.status = "Still printing…".into();
             return;
@@ -699,7 +886,14 @@ impl App {
         let printer = self.args.printer.clone();
         let history_dir = self.history.as_ref().map(|h| h.dir.clone());
         thread::spawn(move || {
-            let result = print_in_background(&tx, printer.as_deref(), &label, count, history_dir);
+            let result = print_in_background(
+                &tx,
+                printer.as_deref(),
+                &label,
+                count,
+                history_dir,
+                recipe.as_deref(),
+            );
             let _ = tx.send(Msg::PrintDone(result.map_err(|e| format!("{e:#}"))));
         });
     }
@@ -718,7 +912,7 @@ impl App {
                     let _ = tx.send(Msg::Log(m.into()));
                 })?;
                 let status = printer::connect(addr)?.status()?;
-                let _ = tx.send(Msg::Tape(status.tape_summary()));
+                let _ = tx.send(Msg::Tape(status.tape_summary(), status.tape_colors()));
                 let errors = status.errors();
                 let _ = tx.send(Msg::Log(if errors.is_empty() {
                     format!("{addr}: ready, {}", status.tape_summary())
@@ -754,7 +948,14 @@ impl App {
         match msg {
             Msg::Log(line) => self.status = line,
             Msg::Progress(done, total) => self.progress = Some((done, total)),
-            Msg::Tape(tape) => self.tape = Some(tape),
+            Msg::Tape(tape, colors) => {
+                self.tape = Some(tape);
+                if colors != self.tape_colors {
+                    self.tape_colors = colors;
+                    self.entry_protos.clear();
+                    self.refresh_preview();
+                }
+            }
             Msg::PrintDone(result) => {
                 self.busy = false;
                 self.progress = None;
@@ -844,6 +1045,7 @@ impl App {
                                 description: entry.description,
                             },
                             self.history_count,
+                            entry.recipe.clone(),
                         ),
                         Err(err) => self.status = format!("{err:#}"),
                     }
@@ -852,7 +1054,9 @@ impl App {
             Tab::Compose => match self.preview.clone() {
                 Some(label) => {
                     let count = self.number(Field::Count, 1u32).max(1);
-                    self.print(label, count);
+                    let recipe = self.recipe();
+                    save_settings(&recipe);
+                    self.print(label, count, Some(recipe.to_string()));
                 }
                 None => {
                     self.status = self
@@ -943,6 +1147,7 @@ impl App {
                     self.popup = Some(Popup::Rename(Input::new(&entry.description)));
                 }
             }
+            KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if self.selected_entry().is_some() {
                     self.popup = Some(Popup::Delete);
@@ -1360,7 +1565,7 @@ impl App {
 
         if !self.entry_protos.contains_key(&entry.base) {
             if let Ok(image) = entry.image() {
-                let pic = self.new_pic(padded(&image));
+                let pic = self.new_pic(self.on_tape(&image));
                 self.entry_protos.insert(entry.base.clone(), pic);
             }
         }
@@ -1559,6 +1764,7 @@ fn print_in_background(
     label: &Label,
     count: u32,
     history_dir: Option<PathBuf>,
+    recipe: Option<&str>,
 ) -> Result<()> {
     let lines = raster::raster_lines(&label.image, label.raw)?;
     let log = |m: &str| {
@@ -1579,7 +1785,7 @@ fn print_in_background(
                 log(&format!("{prefix}{m}"));
             }
             PrintEvent::Status(status) => {
-                let _ = tx.send(Msg::Tape(status.tape_summary()));
+                let _ = tx.send(Msg::Tape(status.tape_summary(), status.tape_colors()));
             }
             PrintEvent::Progress(done, total) => {
                 let _ = tx.send(Msg::Progress(done, total));
@@ -1595,10 +1801,55 @@ fn print_in_background(
                 &label.description,
                 label.raw,
                 count,
+                recipe,
             )?;
         }
     }
     Ok(())
+}
+
+/// `image` with black as `text` and white as `tape`, the greys in between.
+fn tinted(image: &DynamicImage, text: [u8; 3], tape: [u8; 3]) -> DynamicImage {
+    let mut rgba = image.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let light = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+        let mix = |dark: u8, bright: u8| {
+            ((u32::from(dark) * (255 - light) + u32::from(bright) * light) / 255) as u8
+        };
+        pixel.0 = [
+            mix(text[0], tape[0]),
+            mix(text[1], tape[1]),
+            mix(text[2], tape[2]),
+            a,
+        ];
+    }
+    DynamicImage::ImageRgba8(rgba)
+}
+
+/// Where the settings of the last print are kept.
+fn settings_path() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(dir.join("printlabel/last-settings.json"))
+}
+
+fn save_settings(recipe: &Value) {
+    if let Some(path) = settings_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, recipe.to_string());
+    }
+}
+
+fn load_settings() -> Option<Value> {
+    let text = std::fs::read_to_string(settings_path()?).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// The label on a little white margin with a grey frame.
@@ -1913,6 +2164,20 @@ mod tests {
         assert!(filter.swallow(&alt('\\')));
         assert!(!filter.swallow(&key('q')));
         assert!(!filter.swallow(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn previews_take_the_tape_colours() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        }));
+        let tinted = tinted(&image, [255, 255, 255], [0x1f, 0x5f, 0xbf]).to_rgba8();
+        assert_eq!(tinted.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(tinted.get_pixel(1, 0).0, [0x1f, 0x5f, 0xbf, 255]);
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub struct Entry {
     pub last: i64,
     pub prints: u64,
     pub host: String,
+    /// How the label was made (JSON), so it can be opened for editing.
+    pub recipe: Option<String>,
     pixels: Option<String>,
 }
 
@@ -76,6 +78,10 @@ impl Entry {
             last: get("last").parse().unwrap_or(0),
             prints: get("prints").parse().unwrap_or(0),
             host: get("host"),
+            recipe: fields
+                .get("recipe")
+                .filter(|recipe| !recipe.is_empty())
+                .map(|recipe| recipe.to_string()),
             pixels: fields.get("pixels").map(|s| s.to_string()),
             base,
         })
@@ -92,6 +98,7 @@ impl Entry {
             ("last", self.last.to_string()),
             ("prints", self.prints.to_string()),
             ("host", self.host.clone()),
+            ("recipe", self.recipe.clone().unwrap_or_default()),
             ("pixels", self.pixels.clone().unwrap_or_default()),
         ] {
             text.push_str(&format!("{key}={}\n", value.replace(['\n', '\r'], " ")));
@@ -246,6 +253,7 @@ impl History {
         description: &str,
         raw: bool,
         count: u32,
+        recipe: Option<&str>,
     ) -> Result<Entry> {
         let hash = pixel_hash(image);
         let now = chrono::Utc::now().timestamp();
@@ -262,6 +270,9 @@ impl History {
                 }
                 if !mode.is_empty() {
                     entry.mode = mode.into();
+                }
+                if let Some(recipe) = recipe {
+                    entry.recipe = Some(recipe.into());
                 }
                 entry.write()?;
                 return Ok(entry);
@@ -280,6 +291,7 @@ impl History {
             last: now,
             prints: u64::from(count),
             host,
+            recipe: recipe.map(Into::into),
             pixels: Some(hash),
         };
         image
@@ -355,13 +367,13 @@ mod tests {
         let dir = tmpdir("record");
         let history = History::open(Some(&dir)).unwrap();
         history
-            .record(&label(1), "text", "USB HUB", false, 1)
+            .record(&label(1), "text", "USB HUB", false, 1, None)
             .unwrap();
         history
-            .record(&label(2), "cable", "MP4 cable", false, 2)
+            .record(&label(2), "cable", "MP4 cable", false, 2, None)
             .unwrap();
         let again = history
-            .record(&label(1), "text", "USB HUB", false, 3)
+            .record(&label(1), "text", "USB HUB", false, 3, None)
             .unwrap();
         assert_eq!(again.prints, 4);
         let entries = history.entries().unwrap();
@@ -381,7 +393,7 @@ mod tests {
         assert!(history.select(Some("9")).is_err());
         // A raw print of the same pixels is a different label.
         history
-            .record(&label(1), "image", "raw one", true, 1)
+            .record(&label(1), "image", "raw one", true, 1, None)
             .unwrap();
         assert_eq!(history.entries().unwrap().len(), 3);
 
@@ -407,7 +419,9 @@ mod tests {
         )
         .unwrap();
         let history = History::open(Some(&dir)).unwrap();
-        let entry = history.record(&label(3), "image", "", false, 1).unwrap();
+        let entry = history
+            .record(&label(3), "image", "", false, 1, None)
+            .unwrap();
         assert_eq!(entry.prints, 4);
         assert_eq!(entry.description, "MP4 cable");
         assert_eq!(history.entries().unwrap().len(), 1);
@@ -422,5 +436,27 @@ mod tests {
             slug("Device Schmutzi #LGE-0001"),
             "device-schmutzi-lge-0001"
         );
+    }
+
+    #[test]
+    fn keeps_the_recipe() {
+        let dir = std::env::temp_dir().join(format!("printlabel-recipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let history = History::open(Some(&dir)).unwrap();
+        let recipe = r#"{"type":"cable","fields":{"text":"MP4"}}"#;
+        history
+            .record(&label(4), "cable", "MP4", false, 1, Some(recipe))
+            .unwrap();
+        let entries = history.entries().unwrap();
+        assert_eq!(entries[0].recipe.as_deref(), Some(recipe));
+        // Printing it again from the history keeps the recipe.
+        history
+            .record(&label(4), "cable", "", false, 1, None)
+            .unwrap();
+        assert_eq!(
+            history.entries().unwrap()[0].recipe.as_deref(),
+            Some(recipe)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

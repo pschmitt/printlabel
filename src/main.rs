@@ -558,6 +558,7 @@ fn print_label(mut label: Label, opts: &PrintOpts) -> Result<ExitCode> {
                 &label.description,
                 label.raw,
                 opts.count,
+                None,
             )
         }) {
             Ok(_) => {}
