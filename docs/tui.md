@@ -40,6 +40,7 @@ to go missing.
 | New label | `Esc` | Back to the history |
 | Everywhere | `Ctrl-H` `Ctrl-N` | History, new label |
 | Everywhere | `Ctrl-P` `Ctrl-S` | Print, printer status |
-| Everywhere | `?` `Ctrl-C` | Help, quit |
+| Everywhere | `?` | Help |
+| Everywhere | `Ctrl-C` `Shift-Alt-Q` | Quit |
 
 The font field takes a file or a fontconfig name, as `--font` does.

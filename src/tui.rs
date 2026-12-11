@@ -741,7 +741,8 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if (ctrl && key.code == KeyCode::Char('c')) || (alt && key.code == KeyCode::Char('Q')) {
             self.quit = true;
             return;
         }
@@ -1602,7 +1603,7 @@ New label
 
 Everywhere
   Ctrl-H history   Ctrl-N new label   Ctrl-P print
-  Ctrl-S printer status   Ctrl-C quit
+  Ctrl-S printer status   Ctrl-C Shift-Alt-Q quit
   Mouse: click to select, double-click to print, wheel to scroll
 
 Press any key to close.";
