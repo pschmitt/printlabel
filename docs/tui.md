@@ -25,8 +25,9 @@ label's real proportions: a smaller font looks smaller.
 
 Every print from the form stores its recipe (type, fields and toggles) with
 the label: `e` in the history opens it in the form to change and print it.
-The form starts with the settings of the last print (type, icon, sizes,
-font and toggles), kept in `$XDG_STATE_HOME/printlabel/last-settings.json`.
+The TUI opens on the new label form, filled with the settings of the last
+print (type, icon, sizes, font and toggles), kept in
+`$XDG_STATE_HOME/printlabel/last-settings.json`.
 
 The mouse works too: click a tab, a history entry, a form field or a value
 to change it, double-click to print, and scroll lists with the wheel.

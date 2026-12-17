@@ -456,7 +456,7 @@ impl App {
             filter: Input::default(),
             filtering: false,
             history_count: 1,
-            tab: Tab::History,
+            tab: Tab::Compose,
             popup: None,
             mode: Mode::Text,
             focus: 1,
@@ -496,9 +496,6 @@ impl App {
                 app.inputs.insert(Field::Font, Input::new(&font));
                 app.reload_fonts();
             }
-        }
-        if app.entries.is_empty() {
-            app.tab = Tab::Compose;
         }
         app.refresh_preview();
         Ok(app)
@@ -1505,6 +1502,7 @@ impl App {
             (Tab::History, true) => &[("type", "filter"), ("Enter", "done"), ("Esc", "clear")],
             (Tab::History, false) => &[
                 ("Enter", "print"),
+                ("e", "edit"),
                 ("+/-", "copies"),
                 ("/", "filter"),
                 ("r", "rename"),
@@ -1960,7 +1958,7 @@ History
   + -         copies            /         filter by name
   r           rename            d         delete
   n Tab       new label         s         ask the printer
-  q           quit
+  e           edit in the form  q         quit
 
 New label
   Tab ↑↓ Enter next field       ←→ Space  change type, icon, toggles
