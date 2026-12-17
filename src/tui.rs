@@ -294,6 +294,18 @@ impl Field {
         matches!(self, Field::Mode | Field::Icon) || self.is_toggle()
     }
 
+    /// Number fields step with ← → (and + -): (step, min, max).
+    fn steps(self) -> Option<(f32, f32, f32)> {
+        match self {
+            Field::TextSize => Some((0.5, 1.0, 15.0)),
+            Field::FontSize => Some((0.5, 2.0, 12.0)),
+            Field::Wrap => Some((1.0, 0.0, 60.0)),
+            Field::QrSize => Some((4.0, 16.0, 128.0)),
+            Field::Count => Some((1.0, 1.0, 99.0)),
+            _ => None,
+        }
+    }
+
     fn is_toggle(self) -> bool {
         matches!(
             self,
@@ -360,6 +372,13 @@ enum Msg {
 
 enum Popup {
     Rename(Input),
+    /// Pick an installed font: the filter, the selection and the font the
+    /// form had when the picker opened (Esc goes back to it).
+    Font {
+        filter: Input,
+        list: ListState,
+        before: String,
+    },
     Delete,
     Help,
 }
@@ -377,6 +396,8 @@ struct App {
     history_count: u32,
     tab: Tab,
     popup: Option<Popup>,
+    /// Installed font families (fontconfig), read when first needed.
+    font_families: Option<Vec<String>>,
 
     mode: Mode,
     focus: usize,
@@ -472,6 +493,7 @@ impl App {
             history_count: 1,
             tab: Tab::Compose,
             popup: None,
+            font_families: None,
             mode: Mode::Text,
             focus: 1,
             inputs,
@@ -1122,6 +1144,11 @@ impl App {
     fn on_popup_key(&mut self, popup: Popup, key: KeyEvent) {
         match popup {
             Popup::Help => {}
+            Popup::Font {
+                filter,
+                list,
+                before,
+            } => self.on_font_key(filter, list, before, key),
             Popup::Delete => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y')) {
                     if let (Some(history), Some(entry)) =
@@ -1243,11 +1270,27 @@ impl App {
             KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
             KeyCode::Enter if field == Field::NetboxQuery => self.search_netbox(),
+            KeyCode::Enter if field == Field::Font => self.open_font_picker(""),
             // Print is Ctrl-P only: Enter after typing must not waste tape.
             KeyCode::Enter => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field.is_choice() => {
                 self.change_value(field, key.code != KeyCode::Left);
                 changed = true;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('-' | '+')
+                if field.steps().is_some() =>
+            {
+                changed = self.step_number(
+                    field,
+                    matches!(key.code, KeyCode::Right | KeyCode::Char('+')),
+                );
+            }
+            KeyCode::Left | KeyCode::Right if field == Field::Font => {
+                changed = self.cycle_font(key.code == KeyCode::Right);
+            }
+            KeyCode::Char(' ') if field == Field::Font => self.open_font_picker(""),
+            KeyCode::Char(c) if field == Field::Font && !c.is_control() => {
+                self.open_font_picker(&c.to_string());
             }
             _ if field.is_input() => {
                 let input = self.inputs.entry(field).or_default();
@@ -1279,6 +1322,162 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Step a number field up or down within its range. An empty text size
+    /// (auto) starts from about the size auto picks. Returns whether it changed.
+    fn step_number(&mut self, field: Field, up: bool) -> bool {
+        let Some((step, min, max)) = field.steps() else {
+            return false;
+        };
+        let current = self
+            .input(field)
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .or(match field {
+                Field::TextSize if self.mode == Mode::Qr => Some(3.0),
+                Field::TextSize => Some(12.0),
+                _ => None,
+            });
+        let Some(current) = current else {
+            return false;
+        };
+        // Snap to the step grid, then move one step.
+        let snapped = (current / step).round() * step;
+        let next = if up {
+            if snapped > current {
+                snapped
+            } else {
+                snapped + step
+            }
+        } else if snapped < current {
+            snapped
+        } else {
+            snapped - step
+        }
+        .clamp(min, max);
+        let text = format_number(next);
+        if text == self.input(field) {
+            return false;
+        }
+        self.inputs.insert(field, Input::new(&text));
+        true
+    }
+
+    fn families(&mut self) -> &[String] {
+        self.font_families
+            .get_or_insert_with(|| crate::render::font_families().unwrap_or_default())
+    }
+
+    /// Choices for the font field: the default (empty) and every family.
+    fn font_choices(&mut self) -> Vec<String> {
+        std::iter::once(String::new())
+            .chain(self.families().iter().cloned())
+            .collect()
+    }
+
+    /// The next or previous installed family. Returns whether it changed.
+    fn cycle_font(&mut self, forward: bool) -> bool {
+        let choices = self.font_choices();
+        let current = self.input(Field::Font).trim().to_lowercase();
+        let family = current.split(':').next().unwrap_or("").to_string();
+        let index = choices
+            .iter()
+            .position(|c| c.to_lowercase() == family)
+            .map_or(0, |i| {
+                if forward {
+                    (i + 1) % choices.len()
+                } else {
+                    (i + choices.len() - 1) % choices.len()
+                }
+            });
+        self.inputs.insert(Field::Font, Input::new(&choices[index]));
+        true
+    }
+
+    fn open_font_picker(&mut self, filter: &str) {
+        let before = self.input(Field::Font).to_string();
+        let mut list = ListState::default();
+        list.select(Some(0));
+        self.families();
+        self.popup = Some(Popup::Font {
+            filter: Input::new(filter),
+            list,
+            before,
+        });
+    }
+
+    /// The font choices matching the picker's filter.
+    fn font_matches(&self, filter: &str) -> Vec<String> {
+        let filter = filter.trim().to_lowercase();
+        std::iter::once(String::new())
+            .chain(self.font_families.iter().flatten().cloned())
+            .filter(|f| {
+                if filter.is_empty() {
+                    true
+                } else if f.is_empty() {
+                    "default".contains(&filter)
+                } else {
+                    f.to_lowercase().contains(&filter)
+                }
+            })
+            .collect()
+    }
+
+    fn on_font_key(
+        &mut self,
+        mut filter: Input,
+        mut list: ListState,
+        before: String,
+        key: KeyEvent,
+    ) {
+        let set_font = |app: &mut Self, font: &str| {
+            if app.input(Field::Font) != font {
+                app.inputs.insert(Field::Font, Input::new(font));
+                app.after_change(Field::Font);
+            }
+        };
+        match key.code {
+            KeyCode::Esc => {
+                set_font(self, &before);
+                return;
+            }
+            KeyCode::Enter => {
+                let matches = self.font_matches(&filter.value);
+                if let Some(font) = list.selected().and_then(|i| matches.get(i)) {
+                    let font = font.clone();
+                    set_font(self, &font);
+                }
+                return;
+            }
+            KeyCode::Down | KeyCode::Up => {
+                let len = self.font_matches(&filter.value).len();
+                let current = list.selected().unwrap_or(0);
+                let next = if key.code == KeyCode::Down {
+                    (current + 1).min(len.saturating_sub(1))
+                } else {
+                    current.saturating_sub(1)
+                };
+                list.select(Some(next));
+            }
+            _ => {
+                if filter.handle(key) {
+                    list.select(Some(0));
+                }
+            }
+        }
+        // Show the highlighted font in the preview right away.
+        let matches = self.font_matches(&filter.value);
+        if let Some(font) = list.selected().and_then(|i| matches.get(i)) {
+            let font = font.clone();
+            set_font(self, &font);
+        }
+        self.popup = Some(Popup::Font {
+            filter,
+            list,
+            before,
+        });
     }
 
     fn after_change(&mut self, field: Field) {
@@ -1445,6 +1644,42 @@ impl App {
                     ]))
                     .block(panel("Delete", ROSE)),
                     area,
+                );
+            }
+            Some(Popup::Font { filter, list, .. }) => {
+                let matches = self.font_matches(&filter.value);
+                let area = centered(frame.area(), 52, 22);
+                frame.render_widget(Clear, area);
+                let block = panel(&format!("Font ({})", matches.len()), VIOLET);
+                let inner = block.inner(area);
+                frame.render_widget(block, area);
+                let [search, list_area] =
+                    Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::from(" › ").fg(MINT),
+                        Span::from(filter.value.clone()).fg(TEXT),
+                    ]),
+                    search,
+                );
+                frame.set_cursor_position((search.x + 3 + filter.cursor as u16, search.y));
+                let items: Vec<ListItem> = matches
+                    .iter()
+                    .map(|f| {
+                        ListItem::new(if f.is_empty() {
+                            Line::from(Span::from("default (DejaVu Sans)").fg(DIM).italic())
+                        } else {
+                            Line::from(Span::from(f.clone()).fg(TEXT))
+                        })
+                    })
+                    .collect();
+                let mut state = list.clone();
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .highlight_style(Style::new().bg(PICK).fg(VIOLET).bold())
+                        .highlight_symbol("▸ "),
+                    list_area,
+                    &mut state,
                 );
             }
             Some(Popup::Help) => {
@@ -1789,17 +2024,33 @@ impl App {
                     } else {
                         Style::new().fg(TEXT)
                     };
-                    let line = if input.value.is_empty() && field == Field::TextSize {
-                        Line::from("auto").fg(DIM).italic()
+                    let stepper = field.steps().is_some();
+                    let shown = if input.value.is_empty() && field == Field::TextSize {
+                        Span::from("auto").fg(DIM).italic()
+                    } else if input.value.is_empty() && field == Field::Font {
+                        Span::from("default").fg(DIM).italic()
                     } else {
-                        Line::from(input.value.clone()).style(style)
+                        Span::from(input.value.clone()).style(style)
                     };
-                    frame.render_widget(line, value_area);
-                    if focused {
-                        frame.set_cursor_position((
-                            value_area.x + input.cursor as u16,
-                            value_area.y,
-                        ));
+                    let mut spans = Vec::new();
+                    if stepper && focused {
+                        spans.push(Span::from("◀ ").fg(VIOLET));
+                    }
+                    spans.push(shown);
+                    if stepper && focused {
+                        spans.push(Span::from(" ▶").fg(VIOLET));
+                    } else if field == Field::Font && focused {
+                        spans.push(Span::from("  Enter: pick, ←→: next").fg(DIM));
+                    }
+                    frame.render_widget(Line::from(spans), value_area);
+                    if focused && field != Field::Font {
+                        let offset = if stepper { 2 } else { 0 };
+                        let cursor = if input.value.is_empty() {
+                            0
+                        } else {
+                            input.cursor as u16
+                        };
+                        frame.set_cursor_position((value_area.x + offset + cursor, value_area.y));
                     }
                 }
             }
@@ -1996,6 +2247,12 @@ fn kv(key: &str, value: &str) -> Line<'static> {
     ])
 }
 
+/// A number for a form field: no trailing ".0".
+fn format_number(value: f32) -> String {
+    let text = format!("{value:.1}");
+    text.strip_suffix(".0").unwrap_or(&text).to_string()
+}
+
 /// A rounded panel with a coloured title.
 fn panel(title: &str, color: Color) -> Block<'static> {
     let block = Block::bordered()
@@ -2064,6 +2321,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Tab ↑↓ Enter", "next field"),
             ("←→ Space", "change type, icon, toggles"),
+            ("←→ + -", "step sizes, copies"),
+            ("Enter", "pick a font (font field)"),
             ("Ctrl-P", "print"),
             ("Enter", "search (NetBox field)"),
             ("Esc", "back to the history"),
@@ -2362,6 +2621,12 @@ mod tests {
         assert!(filter.swallow(&alt('\\')));
         assert!(!filter.swallow(&key('q')));
         assert!(!filter.swallow(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn numbers_format_without_trailing_zero() {
+        assert_eq!(format_number(6.0), "6");
+        assert_eq!(format_number(6.5), "6.5");
     }
 
     #[test]

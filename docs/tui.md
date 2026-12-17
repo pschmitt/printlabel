@@ -51,6 +51,8 @@ to go missing.
 | History | `s` | Printer status |
 | New label | `Tab` `↑` `↓` `Enter` | Next field |
 | New label | `←` `→` `Space` | Change the type, icon or a toggle |
+| New label | `←` `→` `+` `-` | Step a number (sizes, wrap zone, copies) |
+| New label | `Enter` (font field) | Pick an installed font (type to filter); `←` `→` step through them |
 | New label | `Ctrl-P` | Print (`Enter` only moves on, or searches in the NetBox field) |
 | New label | `Esc` | Back to the history |
 | Everywhere | `Ctrl-H` `Ctrl-N` | History, new label |
@@ -58,6 +60,9 @@ to go missing.
 | Everywhere | `?` | Help |
 | Everywhere | `Ctrl-C` `Shift-Alt-Q` | Quit |
 
-The font field takes a file or a fontconfig name, as `--font` does. Text and
+The font field offers the installed font families (`printlabel fonts`); the
+preview follows the highlighted font while you pick, and `Esc` goes back to
+the one you had. A font file or a fontconfig name, as `--font` takes, still
+comes in through the last settings or `--font`. Text and
 QR code labels have a text size field (mm, as `--font-size`); empty means
 `auto`, as big as fits. Cable labels keep their own font size (8 mm).
