@@ -55,4 +55,6 @@ to go missing.
 | Everywhere | `?` | Help |
 | Everywhere | `Ctrl-C` `Shift-Alt-Q` | Quit |
 
-The font field takes a file or a fontconfig name, as `--font` does.
+The font field takes a file or a fontconfig name, as `--font` does. Text and
+QR code labels have a text size field (mm, as `--font-size`); empty means
+`auto`, as big as fits. Cable labels keep their own font size (8 mm).

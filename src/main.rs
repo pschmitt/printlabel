@@ -138,9 +138,9 @@ struct PrintArgs {
     #[arg(long, value_name = "MM", default_value_t = 16.0)]
     wrap: f32,
 
-    /// Cable label font size in mm
-    #[arg(long, value_name = "MM", default_value_t = 8.0)]
-    font_size: f32,
+    /// Font size (em) in mm [default: as big as fits; --cable: 8]
+    #[arg(long, value_name = "MM")]
+    font_size: Option<f32>,
 
     /// NetBox: QR code and asset tag only (default)
     #[arg(long, requires = "netbox", conflicts_with = "long")]
@@ -374,8 +374,13 @@ fn print_command(args: PrintArgs) -> Result<ExitCode> {
         return list_history(&History::open(args.opts.history_dir.as_deref())?, None);
     }
     if let Some(selector) = args.reprint.as_deref() {
-        if args.invert || args.black || args.scale.is_some() || !args.text.is_empty() {
-            bail!("--reprint prints the stored label as it was; --invert, --black, --scale and text do not apply");
+        if args.invert
+            || args.black
+            || args.scale.is_some()
+            || args.font_size.is_some()
+            || !args.text.is_empty()
+        {
+            bail!("--reprint prints the stored label as it was; --invert, --black, --scale, --font-size and text do not apply");
         }
         return reprint(Some(selector), &args.opts);
     }
@@ -418,12 +423,13 @@ fn print_command(args: PrintArgs) -> Result<ExitCode> {
             text,
             size: qr_size,
             black: args.black,
+            font_size: args.font_size,
         }
     } else if args.cable {
         Spec::Cable {
             text,
             icon: args.icon.clone(),
-            font_size: args.font_size,
+            font_size: args.font_size.unwrap_or(8.0),
             wrap: args.wrap,
         }
     } else if text.is_empty() {
@@ -442,7 +448,10 @@ fn print_command(args: PrintArgs) -> Result<ExitCode> {
             "nothing to print: give a label text, --cable, --qr, --image or --netbox (see --help)"
         );
     } else {
-        Spec::Text { text }
+        Spec::Text {
+            text,
+            font_size: args.font_size,
+        }
     };
 
     let fonts = match spec {

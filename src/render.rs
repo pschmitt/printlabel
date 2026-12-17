@@ -13,6 +13,8 @@ use crate::icons;
 
 const WHITE: Luma<u8> = Luma([255]);
 pub const DPI: f32 = 180.0;
+/// Dots across the print head.
+const HEAD_PX: u32 = 128;
 
 pub fn mm(value: f32) -> f32 {
     value * DPI / 25.4
@@ -231,10 +233,14 @@ pub fn normalize_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A plain text label. Text without descenders or brackets gets a bigger
-/// font, the rest a font that keeps them on the tape.
-pub fn text_label(fonts: &Fonts, text: &str) -> GrayImage {
+/// A plain text label. Without `size` (em size in mm), text without
+/// descenders or brackets gets a bigger font, the rest a font that keeps them
+/// on the tape.
+pub fn text_label(fonts: &Fonts, text: &str, size: Option<f32>) -> Result<GrayImage> {
     let text = normalize_line(text);
+    if let Some(size) = size {
+        return sized_text_label(fonts, &text, size);
+    }
     let needs_room = text.chars().any(|c| "]jgpq|\\$/@_(){}[".contains(c));
     if needs_room {
         // The size ImageMagick's `-size x82 label:` picked in the shell
@@ -249,7 +255,7 @@ pub fn text_label(fonts: &Fonts, text: &str) -> GrayImage {
         let mut img = GrayImage::from_pixel(width, height, WHITE);
         let descent = -t.font.as_scaled(t.scale).descent();
         t.draw(&mut img, &text, 0.0, 82.0 - descent);
-        img
+        Ok(img)
     } else {
         let t = Text {
             font: &fonts.regular,
@@ -259,8 +265,28 @@ pub fn text_label(fonts: &Fonts, text: &str) -> GrayImage {
         let height = 10 + 5 + t.line_height().ceil() as u32 + 10;
         let mut img = GrayImage::from_pixel(width, height, WHITE);
         t.draw(&mut img, &text, 10.0, 15.0 + t.ascent());
-        img
+        Ok(img)
     }
+}
+
+/// A text label at a given em size in mm, its line box centred on the head.
+fn sized_text_label(fonts: &Fonts, text: &str, size: f32) -> Result<GrayImage> {
+    if !size.is_finite() || size <= 0.0 {
+        bail!("the font size must be a positive number of mm");
+    }
+    let t = Text {
+        font: &fonts.regular,
+        scale: em(&fonts.regular, mm(size)),
+    };
+    let height = t.line_height().ceil() as u32;
+    if height > HEAD_PX {
+        let max = size * HEAD_PX as f32 / t.line_height();
+        bail!("font size {size} mm is too big for the print head (at most {max:.1} mm)");
+    }
+    let width = t.width(text).ceil() as u32 + 20;
+    let mut img = GrayImage::from_pixel(width, height.max(1), WHITE);
+    t.draw(&mut img, text, 10.0, t.ascent());
+    Ok(img)
 }
 
 /// A QR code with a one-module quiet zone, scaled to `size` px square.
@@ -334,13 +360,15 @@ fn text_beside(t: &Text, lines: &[&str], height: u32) -> GrayImage {
     img
 }
 
-/// A QR code with text on its right.
+/// A QR code with text on its right: the largest that fits, or `font_size`
+/// (em size in mm).
 pub fn qr_with_text(
     fonts: &Fonts,
     data: &str,
     text: &str,
     size: u32,
     black: bool,
+    font_size: Option<f32>,
 ) -> Result<GrayImage> {
     let mut code = qr(data, size)?;
     if black {
@@ -348,9 +376,25 @@ pub fn qr_with_text(
     }
     let text = normalize_line(text);
     let lines = [text.as_str()];
-    let t = fit_text(&fonts.regular, 20, &lines, |t| {
-        t.line_height().ceil() as u32 <= size
-    })?;
+    let t = match font_size {
+        Some(font_size) => {
+            if !font_size.is_finite() || font_size <= 0.0 {
+                bail!("the font size must be a positive number of mm");
+            }
+            let t = Text {
+                font: &fonts.regular,
+                scale: em(&fonts.regular, mm(font_size)),
+            };
+            if t.line_height().ceil() as u32 > size {
+                let max = font_size * size as f32 / t.line_height();
+                bail!("font size {font_size} mm is taller than the {size} px QR code (at most {max:.1} mm)");
+            }
+            t
+        }
+        None => fit_text(&fonts.regular, 20, &lines, |t| {
+            t.line_height().ceil() as u32 <= size
+        })?,
+    };
     Ok(append(&code, &text_beside(&t, &lines, size)))
 }
 
@@ -540,10 +584,19 @@ mod tests {
     fn labels_fit_the_head() {
         let Some(fonts) = fonts() else { return };
         for text in ["USB HUB", "pjq_[]", "hello"] {
-            let img = text_label(&fonts, text);
+            let img = text_label(&fonts, text, None).unwrap();
             assert!(img.height() <= 128, "{text}: {}", img.height());
             assert!(img.pixels().any(|p| p.0[0] < 128));
         }
+        let small = text_label(&fonts, "hello", Some(4.0)).unwrap();
+        let big = text_label(&fonts, "hello", Some(10.0)).unwrap();
+        assert!(small.height() < big.height() && small.width() < big.width());
+        assert!(text_label(&fonts, "hello", Some(40.0)).is_err());
+        assert!(text_label(&fonts, "hello", Some(0.0)).is_err());
+        let qr_small = qr_with_text(&fonts, "x", "hello", 64, false, Some(2.0)).unwrap();
+        let qr_auto = qr_with_text(&fonts, "x", "hello", 64, false, None).unwrap();
+        assert!(qr_small.width() < qr_auto.width());
+        assert!(qr_with_text(&fonts, "x", "hello", 64, false, Some(12.0)).is_err());
         let cable = cable_label(
             &fonts,
             &CableLabel {

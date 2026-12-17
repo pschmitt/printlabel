@@ -10,7 +10,13 @@ dithered (Floyd-Steinberg) to black and white.
 printlabel 'USB HUB'
 printlabel --invert 'USB HUB'      # white on black
 printlabel --count 3 'USB HUB'     # three copies
+printlabel --font-size 6 'USB HUB' # 6 mm font instead of as big as fits
 ```
+
+Without `--font-size`, the text is as big as fits on 12 mm tape (about 12 mm,
+less for text with descenders or brackets). `--font-size MM` sets the font's
+em size instead; anything larger than the default runs off 12 mm tape, and
+more than about 15 mm does not fit the print head at all.
 
 ## Cable flags
 
@@ -26,7 +32,7 @@ printlabel --cable --icon mi --wrap 20 --font-size 7 MP4
 | --- | --- | --- |
 | `--icon` | `usb` | `usb`, `network`, `power`, `mi` or `none` |
 | `--wrap MM` | 16 | Length of the wrap zone; 16 mm fits USB cables |
-| `--font-size MM` | 8 | Text height |
+| `--font-size MM` | 8 | Font size (em) |
 
 ## QR codes
 
@@ -34,7 +40,11 @@ printlabel --cable --icon mi --wrap 20 --font-size 7 MP4
 printlabel --qr https://example.com            # the code alone
 printlabel --qr https://example.com test1234   # with text on its right
 printlabel --qr https://example.com --black    # for black tape
+printlabel --qr https://example.com --font-size 5 test1234
 ```
+
+The text next to the code is as big as fits beside it (at most about 2.8 mm),
+or `--font-size MM`, which must not be taller than the code.
 
 `--qr-size PX` (or `PRINTLABEL_QR_SIZE`) sets the code size; 64 px is the safe
 size for 12 mm tape. `--scale 0.8` or `--scale 80%` shrinks it.

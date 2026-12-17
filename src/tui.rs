@@ -174,6 +174,7 @@ enum Field {
     Icon,
     Wrap,
     FontSize,
+    TextSize,
     QrData,
     QrText,
     QrSize,
@@ -191,11 +192,12 @@ enum Field {
 
 impl Field {
     /// The fields a recipe keeps (the NetBox results are kept as the object).
-    const STORED: [Field; 16] = [
+    const STORED: [Field; 17] = [
         Field::Text,
         Field::Icon,
         Field::Wrap,
         Field::FontSize,
+        Field::TextSize,
         Field::QrData,
         Field::QrText,
         Field::QrSize,
@@ -218,6 +220,7 @@ impl Field {
             Field::Icon => "icon",
             Field::Wrap => "wrap",
             Field::FontSize => "font_size",
+            Field::TextSize => "text_size",
             Field::QrData => "qr_data",
             Field::QrText => "qr_text",
             Field::QrSize => "qr_size",
@@ -255,6 +258,7 @@ impl Field {
             Field::Icon => "Icon",
             Field::Wrap => "Wrap zone (mm)",
             Field::FontSize => "Font size (mm)",
+            Field::TextSize => "Text size (mm)",
             Field::QrData => "QR content",
             Field::QrText => "Text",
             Field::QrSize => "QR size (px)",
@@ -289,6 +293,7 @@ impl Field {
             Field::Text
                 | Field::Wrap
                 | Field::FontSize
+                | Field::TextSize
                 | Field::QrData
                 | Field::QrText
                 | Field::QrSize
@@ -303,9 +308,15 @@ impl Field {
 fn fields(mode: Mode) -> Vec<Field> {
     let mut fields = vec![Field::Mode];
     fields.extend(match mode {
-        Mode::Text => vec![Field::Text],
+        Mode::Text => vec![Field::Text, Field::TextSize],
         Mode::Cable => vec![Field::Text, Field::Icon, Field::Wrap, Field::FontSize],
-        Mode::Qr => vec![Field::QrData, Field::QrText, Field::QrSize, Field::Black],
+        Mode::Qr => vec![
+            Field::QrData,
+            Field::QrText,
+            Field::TextSize,
+            Field::QrSize,
+            Field::Black,
+        ],
         Mode::Image => vec![Field::ImagePath, Field::Raw],
         Mode::Netbox => vec![
             Field::NetboxQuery,
@@ -748,11 +759,17 @@ impl App {
         self.input(field).trim().parse().unwrap_or(default)
     }
 
+    /// The text size in mm, None (as big as fits) when empty or not a number.
+    fn text_size(&self) -> Option<f32> {
+        self.input(Field::TextSize).trim().parse().ok()
+    }
+
     fn spec(&self) -> Option<Spec> {
         let black = self.toggles.contains(&Field::Black);
         Some(match self.mode {
             Mode::Text => Spec::Text {
                 text: self.input(Field::Text).into(),
+                font_size: self.text_size(),
             },
             Mode::Cable => Spec::Cable {
                 text: self.input(Field::Text).into(),
@@ -765,6 +782,7 @@ impl App {
                 text: self.input(Field::QrText).into(),
                 size: self.number(Field::QrSize, 64),
                 black,
+                font_size: self.text_size(),
             },
             Mode::Image => {
                 let path = self.input(Field::ImagePath).trim();
@@ -851,7 +869,7 @@ impl App {
         self.preview_error = None;
         let Some(spec) = self.spec() else { return };
         let empty = match &spec {
-            Spec::Text { text } | Spec::Cable { text, .. } => text.trim().is_empty(),
+            Spec::Text { text, .. } | Spec::Cable { text, .. } => text.trim().is_empty(),
             Spec::Qr { data, .. } => data.is_empty(),
             _ => false,
         };
@@ -1695,7 +1713,12 @@ impl App {
                     } else {
                         Style::new().fg(Color::White)
                     };
-                    frame.render_widget(Line::from(input.value.clone()).style(style), value_area);
+                    let line = if input.value.is_empty() && field == Field::TextSize {
+                        Line::from("auto").fg(Color::DarkGray)
+                    } else {
+                        Line::from(input.value.clone()).style(style)
+                    };
+                    frame.render_widget(line, value_area);
                     if focused {
                         frame.set_cursor_position((
                             value_area.x + input.cursor as u16,

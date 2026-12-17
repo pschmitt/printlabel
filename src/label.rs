@@ -13,6 +13,8 @@ use crate::render::{self, CableLabel, Fonts, NetboxLabel};
 pub enum Spec {
     Text {
         text: String,
+        /// Em size in mm; None fits the tape.
+        font_size: Option<f32>,
     },
     Cable {
         text: String,
@@ -25,6 +27,8 @@ pub enum Spec {
         text: String,
         size: u32,
         black: bool,
+        /// Em size in mm of the text; None fits the code.
+        font_size: Option<f32>,
     },
     Image {
         path: PathBuf,
@@ -62,7 +66,7 @@ impl Spec {
 
     pub fn description(&self) -> String {
         match self {
-            Self::Text { text } => render::normalize_line(text),
+            Self::Text { text, .. } => render::normalize_line(text),
             Self::Cable { text, .. } => format!("{} cable", render::normalize_line(text)),
             Self::Qr { data, text, .. } => {
                 if text.trim().is_empty() {
@@ -92,11 +96,11 @@ impl Spec {
         let fonts = || fonts.context("no font available for this label (pass --font FILE)");
         let mut raw = false;
         let mut image = match self {
-            Self::Text { text } => {
+            Self::Text { text, font_size } => {
                 if text.trim().is_empty() {
                     bail!("the label text is empty");
                 }
-                DynamicImage::ImageLuma8(render::text_label(fonts()?, text))
+                DynamicImage::ImageLuma8(render::text_label(fonts()?, text, *font_size)?)
             }
             Self::Cable {
                 text,
@@ -122,6 +126,7 @@ impl Spec {
                 text,
                 size,
                 black,
+                font_size,
             } => {
                 if data.is_empty() {
                     bail!("the QR code content is empty");
@@ -133,7 +138,7 @@ impl Spec {
                     }
                     code
                 } else {
-                    render::qr_with_text(fonts()?, data, text, *size, *black)?
+                    render::qr_with_text(fonts()?, data, text, *size, *black, *font_size)?
                 })
             }
             Self::Image { path, raw: as_is } => {
