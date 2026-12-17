@@ -1210,7 +1210,8 @@ impl App {
             KeyCode::Down => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::Up => self.focus = (self.focus + fields.len() - 1) % fields.len(),
             KeyCode::Enter if field == Field::NetboxQuery => self.search_netbox(),
-            KeyCode::Enter => self.print_current(),
+            // Print is Ctrl-P only: Enter after typing must not waste tape.
+            KeyCode::Enter => self.focus = (self.focus + 1) % fields.len(),
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field.is_choice() => {
                 self.change_value(field, key.code != KeyCode::Left);
                 changed = true;
@@ -1494,7 +1495,7 @@ impl App {
             (Tab::Compose, _) => &[
                 ("Tab/↑↓", "field"),
                 ("←→/Space", "change"),
-                ("Enter", "print"),
+                ("Ctrl-P", "print"),
                 ("Esc", "history"),
                 ("Ctrl-S", "printer"),
                 ("Ctrl-C", "quit"),
@@ -1918,8 +1919,8 @@ History
   q           quit
 
 New label
-  Tab ↑↓      next field        ←→ Space  change type, icon, toggles
-  Enter       print (search in the NetBox field)
+  Tab ↑↓ Enter next field       ←→ Space  change type, icon, toggles
+  Ctrl-P      print             Enter     search (in the NetBox field)
   Esc         back to the history
 
 Everywhere

@@ -46,9 +46,9 @@ to go missing.
 | History | `r` `d` | Rename, delete |
 | History | `n` `Tab` | New label |
 | History | `s` | Printer status |
-| New label | `Tab` `↑` `↓` | Next field |
+| New label | `Tab` `↑` `↓` `Enter` | Next field |
 | New label | `←` `→` `Space` | Change the type, icon or a toggle |
-| New label | `Enter` | Print (search in the NetBox field) |
+| New label | `Ctrl-P` | Print (`Enter` only moves on, or searches in the NetBox field) |
 | New label | `Esc` | Back to the history |
 | Everywhere | `Ctrl-H` `Ctrl-N` | History, new label |
 | Everywhere | `Ctrl-P` `Ctrl-S` | Print, printer status |
