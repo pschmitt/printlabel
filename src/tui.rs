@@ -337,7 +337,8 @@ enum Msg {
     Log(String),
     Progress(usize, usize),
     /// The loaded tape: a description and its colours (text, tape).
-    Tape(String, Option<([u8; 3], [u8; 3])>),
+    /// Summary, colours (text, tape) and width in mm of the loaded tape.
+    Tape(String, Option<([u8; 3], [u8; 3])>, Option<u8>),
     PrintDone(Result<(), String>),
     NetboxResults(Result<Vec<Value>, String>),
     DeviceImage(String, Option<PathBuf>),
@@ -384,6 +385,8 @@ struct App {
     tape: Option<String>,
     /// The loaded tape's colours (text, tape), to show previews in.
     tape_colors: Option<([u8; 3], [u8; 3])>,
+    /// The loaded tape's width in mm (12 until the printer reports one).
+    tape_mm: u8,
     busy: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -472,6 +475,7 @@ impl App {
             progress: None,
             tape: None,
             tape_colors: None,
+            tape_mm: DEFAULT_TAPE_MM,
             busy: false,
             tx,
             rx,
@@ -650,8 +654,20 @@ impl App {
     }
 
     /// A label as it looks on the loaded tape, framed for the preview.
-    fn on_tape(&self, image: &image::DynamicImage) -> image::DynamicImage {
-        let framed = padded(image);
+    /// A preview as it comes out of the printer: across the tape's whole
+    /// width and centred as the print head places it, so a smaller font looks
+    /// smaller instead of being scaled up to fill the preview. Raw images are
+    /// laid out differently and shown as they are.
+    fn on_tape(&self, image: &image::DynamicImage, raw: bool) -> image::DynamicImage {
+        let image = if raw {
+            image.clone()
+        } else {
+            across_tape(
+                image,
+                crate::render::mm(f32::from(self.tape_mm)).round() as u32,
+            )
+        };
+        let framed = padded(&image);
         match self.tape_colors {
             Some((text, tape)) => tinted(&framed, text, tape),
             None => framed,
@@ -881,7 +897,7 @@ impl App {
                 if let Err(err) = raster::raster_lines(&label.image, label.raw) {
                     self.preview_error = Some(format!("{err:#}"));
                 }
-                self.preview_proto = Some(self.new_pic(self.on_tape(&label.image)));
+                self.preview_proto = Some(self.new_pic(self.on_tape(&label.image, label.raw)));
                 self.preview = Some(label);
             }
             Err(err) => self.preview_error = Some(format!("{err:#}")),
@@ -930,7 +946,11 @@ impl App {
                     let _ = tx.send(Msg::Log(m.into()));
                 })?;
                 let status = printer::connect(addr)?.status()?;
-                let _ = tx.send(Msg::Tape(status.tape_summary(), status.tape_colors()));
+                let _ = tx.send(Msg::Tape(
+                    status.tape_summary(),
+                    status.tape_colors(),
+                    status.tape_width(),
+                ));
                 let errors = status.errors();
                 let _ = tx.send(Msg::Log(if errors.is_empty() {
                     format!("{addr}: ready, {}", status.tape_summary())
@@ -966,10 +986,12 @@ impl App {
         match msg {
             Msg::Log(line) => self.status = line,
             Msg::Progress(done, total) => self.progress = Some((done, total)),
-            Msg::Tape(tape, colors) => {
+            Msg::Tape(tape, colors, width) => {
                 self.tape = Some(tape);
-                if colors != self.tape_colors {
+                let width = width.unwrap_or(self.tape_mm);
+                if colors != self.tape_colors || width != self.tape_mm {
                     self.tape_colors = colors;
+                    self.tape_mm = width;
                     self.entry_protos.clear();
                     self.refresh_preview();
                 }
@@ -1584,7 +1606,7 @@ impl App {
 
         if !self.entry_protos.contains_key(&entry.base) {
             if let Ok(image) = entry.image() {
-                let pic = self.new_pic(self.on_tape(&image));
+                let pic = self.new_pic(self.on_tape(&image, entry.raw));
                 self.entry_protos.insert(entry.base.clone(), pic);
             }
         }
@@ -1809,7 +1831,11 @@ fn print_in_background(
                 log(&format!("{prefix}{m}"));
             }
             PrintEvent::Status(status) => {
-                let _ = tx.send(Msg::Tape(status.tape_summary(), status.tape_colors()));
+                let _ = tx.send(Msg::Tape(
+                    status.tape_summary(),
+                    status.tape_colors(),
+                    status.tape_width(),
+                ));
             }
             PrintEvent::Progress(done, total) => {
                 let _ = tx.send(Msg::Progress(done, total));
@@ -1877,6 +1903,24 @@ fn load_settings() -> Option<Value> {
 }
 
 /// The label on a little white margin with a grey frame.
+/// Tape width assumed until the printer reports the loaded tape.
+const DEFAULT_TAPE_MM: u8 = 12;
+
+/// `image` centred on a strip `tape_px` high (at most the print head), white
+/// where the label leaves the tape blank; rows past the tape's edges are cut
+/// off. Images taller than the head are not labels and stay as they are.
+fn across_tape(image: &DynamicImage, tape_px: u32) -> DynamicImage {
+    let tape_px = tape_px.clamp(1, raster::HEAD_DOTS);
+    if image.height() > raster::HEAD_DOTS || image.height() == tape_px {
+        return image.clone();
+    }
+    let mut out =
+        image::RgbaImage::from_pixel(image.width(), tape_px, image::Rgba([255, 255, 255, 255]));
+    let y = (i64::from(tape_px) - i64::from(image.height())) / 2;
+    image::imageops::overlay(&mut out, &image.to_rgba8(), 0, y);
+    DynamicImage::ImageRgba8(out)
+}
+
 fn padded(image: &DynamicImage) -> DynamicImage {
     term::framed(image)
 }
@@ -2188,6 +2232,21 @@ mod tests {
         assert!(filter.swallow(&alt('\\')));
         assert!(!filter.swallow(&key('q')));
         assert!(!filter.swallow(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn previews_keep_the_tape_scale() {
+        let small =
+            DynamicImage::ImageLuma8(image::GrayImage::from_pixel(10, 20, image::Luma([0])));
+        let laid = across_tape(&small, 85).to_rgba8();
+        assert_eq!(laid.dimensions(), (10, 85));
+        assert_eq!(laid.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(laid.get_pixel(0, 42).0, [0, 0, 0, 255]);
+        let tall =
+            DynamicImage::ImageLuma8(image::GrayImage::from_pixel(10, 126, image::Luma([0])));
+        assert_eq!(across_tape(&tall, 85).height(), 85);
+        let raw = DynamicImage::ImageLuma8(image::GrayImage::new(128, 300));
+        assert_eq!(across_tape(&raw, 85).height(), 300);
     }
 
     #[test]

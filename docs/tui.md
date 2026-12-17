@@ -19,7 +19,9 @@ same session both show them right. In NetBox mode the preview also shows
 the object's details and, for devices, the device type picture.
 
 Once the printer has reported its tape (when printing, or with `Ctrl-S`),
-previews show the label in the tape's colours.
+previews show the label in the tape's colours. Previews span the tape's
+whole width (12 mm until the printer reports its tape), so they show the
+label's real proportions: a smaller font looks smaller.
 
 Every print from the form stores its recipe (type, fields and toggles) with
 the label: `e` in the history opens it in the form to change and print it.

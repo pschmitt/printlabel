@@ -208,6 +208,11 @@ impl Status {
         Some((text, tape))
     }
 
+    /// The loaded tape's width in mm, if there is a tape.
+    pub fn tape_width(&self) -> Option<u8> {
+        (self.tape_type != 0 && self.tape_width_mm > 0).then_some(self.tape_width_mm)
+    }
+
     /// Short tape description, e.g. "12 mm, black on White (Flex ID)".
     pub fn tape_summary(&self) -> String {
         if self.tape_type == 0 {
