@@ -18,7 +18,9 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
@@ -34,7 +36,19 @@ use crate::printer::{self, Event as PrintEvent};
 use crate::render::{Fonts, DPI};
 use crate::{icons, raster, term, TuiArgs};
 
-const ACCENT: Color = Color::Cyan;
+// Palette (shared with resume): dark panels, violet accents, mint for what
+// is ready or on, gold for what needs a look, rose for errors.
+const BASE: Color = Color::Rgb(19, 22, 31);
+const PANEL: Color = Color::Rgb(26, 30, 43);
+const PICK: Color = Color::Rgb(52, 57, 80);
+const TEXT: Color = Color::Rgb(220, 226, 245);
+const DIM: Color = Color::Rgb(145, 155, 183);
+const VIOLET: Color = Color::Rgb(190, 164, 250);
+const MINT: Color = Color::Rgb(156, 224, 191);
+const GOLD: Color = Color::Rgb(250, 217, 152);
+const ROSE: Color = Color::Rgb(243, 139, 168);
+const SKY: Color = Color::Rgb(137, 180, 250);
+const ACCENT: Color = VIOLET;
 
 /// A single-line text input.
 #[derive(Default, Clone)]
@@ -1386,6 +1400,10 @@ impl App {
     // ---- drawing --------------------------------------------------------
 
     fn draw(&mut self, frame: &mut Frame) {
+        frame.render_widget(
+            Block::new().style(Style::new().bg(BASE).fg(TEXT)),
+            frame.area(),
+        );
         let [header, body, status, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(5),
@@ -1406,9 +1424,7 @@ impl App {
             Some(Popup::Rename(input)) => {
                 let area = centered(frame.area(), 60, 3);
                 frame.render_widget(Clear, area);
-                let block = Block::bordered()
-                    .title(" Rename ")
-                    .border_style(Style::new().fg(ACCENT));
+                let block = panel("Rename", GOLD);
                 let inner = block.inner(area);
                 frame.render_widget(Paragraph::new(input.value.as_str()).block(block), area);
                 frame.set_cursor_position((inner.x + input.cursor as u16, inner.y));
@@ -1421,36 +1437,48 @@ impl App {
                 let area = centered(frame.area(), 60, 3);
                 frame.render_widget(Clear, area);
                 frame.render_widget(
-                    Paragraph::new(format!("Delete '{name}' from the history? (y/n)")).block(
-                        Block::bordered()
-                            .title(" Delete ")
-                            .border_style(Style::new().fg(Color::Red)),
-                    ),
+                    Paragraph::new(Line::from(vec![
+                        Span::from("Delete "),
+                        Span::from(format!("'{name}'")).fg(GOLD).bold(),
+                        Span::from(" from the history? "),
+                        Span::from("(y/n)").fg(ROSE).bold(),
+                    ]))
+                    .block(panel("Delete", ROSE)),
                     area,
                 );
             }
             Some(Popup::Help) => {
-                let area = centered(frame.area(), 64, 18);
+                let lines = help_lines();
+                let area = centered(frame.area(), 56, lines.len() as u16 + 2);
                 frame.render_widget(Clear, area);
-                frame.render_widget(
-                    Paragraph::new(HELP).block(Block::bordered().title(" Keys ")),
-                    area,
-                );
+                frame.render_widget(Paragraph::new(lines).block(panel("Keys", VIOLET)), area);
             }
             None => {}
         }
     }
 
     fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
+        const BRAND: &str = " 󰓹 printlabel ";
+        let brand_width = BRAND.chars().count() as u16;
+        let [brand, left, right] = Layout::horizontal([
+            Constraint::Length(brand_width + 1),
+            Constraint::Min(30),
+            Constraint::Length(44),
+        ])
+        .areas(area);
+        frame.render_widget(
+            Line::from(Span::from(BRAND).fg(BASE).bg(VIOLET).bold()),
+            brand,
+        );
         let tabs = Tabs::new(vec![" History [Ctrl-H] ", " New label [Ctrl-N] "])
             .select(match self.tab {
                 Tab::History => 0,
                 Tab::Compose => 1,
             })
-            .highlight_style(Style::new().fg(Color::Black).bg(ACCENT).bold())
+            .style(Style::new().fg(DIM))
+            .highlight_style(Style::new().fg(VIOLET).bg(PICK).bold())
+            .padding("", "")
             .divider("");
-        let [left, right] =
-            Layout::horizontal([Constraint::Min(30), Constraint::Length(44)]).areas(area);
         frame.render_widget(tabs, left);
         let history_width = " History [Ctrl-H] ".chars().count() as u16;
         let compose_width = " New label [Ctrl-N] ".chars().count() as u16;
@@ -1472,29 +1500,43 @@ impl App {
             ),
         ];
         let tape = match &self.tape {
-            Some(tape) => format!("tape: {tape} "),
-            None => "printer: ? (Ctrl-S) ".into(),
+            Some(tape) if tape != "no tape" => Line::from(vec![
+                Span::from("● ").fg(MINT),
+                Span::from(format!("{tape} ")).fg(TEXT),
+            ]),
+            Some(tape) => Line::from(vec![
+                Span::from("● ").fg(ROSE),
+                Span::from(format!("{tape} ")).fg(ROSE),
+            ]),
+            None => Line::from(vec![
+                Span::from("○ ").fg(GOLD),
+                Span::from("printer ? ").fg(DIM),
+                Span::from("Ctrl-S ").fg(GOLD),
+            ]),
         };
-        frame.render_widget(Line::from(tape).right_aligned().fg(Color::DarkGray), right);
+        frame.render_widget(tape.right_aligned(), right);
     }
 
     fn draw_status(&self, frame: &mut Frame, area: Rect) {
-        let mut text = self.status.clone();
+        let error = self.status.starts_with("Error");
+        let mut spans = Vec::new();
+        if !self.status.is_empty() {
+            spans.extend([
+                Span::from(if error { " ✗ " } else { " › " }).fg(if error { ROSE } else { MINT }),
+                Span::from(self.status.clone()).fg(if error { ROSE } else { GOLD }),
+            ]);
+        }
         if let Some((done, total)) = self.progress {
             let width = 20;
             let filled = done * width / total.max(1);
-            text = format!(
-                "{text}  [{}{}] {done}/{total}",
-                "█".repeat(filled),
-                "·".repeat(width - filled)
-            );
+            spans.extend([
+                Span::from("  "),
+                Span::from("━".repeat(filled)).fg(MINT),
+                Span::from("━".repeat(width - filled)).fg(PICK),
+                Span::from(format!(" {done}/{total}")).fg(DIM),
+            ]);
         }
-        let style = if text.starts_with("Error") {
-            Style::new().fg(Color::Red)
-        } else {
-            Style::new().fg(Color::Yellow)
-        };
-        frame.render_widget(Line::from(text).style(style), area);
+        frame.render_widget(Line::from(spans), area);
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
@@ -1525,10 +1567,8 @@ impl App {
             .iter()
             .flat_map(|(k, v)| {
                 [
-                    Span::from(format!(" {k} "))
-                        .fg(Color::Black)
-                        .bg(Color::DarkGray),
-                    Span::from(format!(" {v}  ")),
+                    Span::from(format!(" {k}")).fg(VIOLET).bold(),
+                    Span::from(format!(" {v} ")).fg(DIM),
                 ]
             })
             .collect();
@@ -1556,25 +1596,19 @@ impl App {
             .map(|&i| {
                 let e = &self.entries[i];
                 ListItem::new(Line::from(vec![
-                    Span::from(format!("{:>3} ", i + 1)).fg(Color::DarkGray),
-                    Span::from(e.description.clone()),
-                    Span::from(format!("  {} ×{}", e.mode, e.prints)).fg(Color::DarkGray),
+                    Span::from(format!("{:>3} ", i + 1)).fg(DIM),
+                    Span::from(mode_icon(&e.mode)).fg(mode_color(&e.mode)),
+                    Span::from(" "),
+                    Span::from(e.description.clone()).fg(TEXT),
+                    Span::from(format!("  ×{}", e.prints)).fg(DIM),
                 ]))
             })
             .collect();
         let empty = items.is_empty();
         let list = List::new(items)
-            .block(
-                Block::bordered()
-                    .title(title)
-                    .border_style(Style::new().fg(ACCENT)),
-            )
-            .highlight_style(
-                Style::new()
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("▶ ");
+            .block(panel(title.trim(), VIOLET))
+            .highlight_style(Style::new().bg(PICK).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, list_area, &mut self.list);
         self.history_area = list_area;
         if empty {
@@ -1584,7 +1618,7 @@ impl App {
                 "Nothing matches the filter."
             };
             frame.render_widget(
-                Paragraph::new(hint).fg(Color::DarkGray),
+                Paragraph::new(hint).fg(DIM),
                 list_area.inner(Margin::new(2, 2)),
             );
         }
@@ -1593,7 +1627,7 @@ impl App {
             frame.set_cursor_position((x.min(list_area.right().saturating_sub(2)), list_area.y));
         }
 
-        let block = Block::bordered().title(" Label ");
+        let block = panel("Label", MINT);
         let inner = block.inner(detail_area);
         frame.render_widget(block, detail_area);
         let Some(entry) = self.selected_entry().cloned() else {
@@ -1616,7 +1650,11 @@ impl App {
         let size = entry.image().map(|i| size_text(&i)).unwrap_or_default();
         let info = vec![
             kv("Name", &entry.description),
-            kv("Type", &entry.mode),
+            Line::from(vec![
+                Span::from(format!("{:<13}", "Type")).fg(ACCENT),
+                Span::from(format!("{} {}", mode_icon(&entry.mode), entry.mode))
+                    .fg(mode_color(&entry.mode)),
+            ]),
             kv(
                 "Printed",
                 &format!(
@@ -1647,9 +1685,7 @@ impl App {
         let [form_area, preview_area] =
             Layout::vertical([Constraint::Length(form_height), Constraint::Min(6)]).areas(area);
 
-        let block = Block::bordered()
-            .title(" New label ")
-            .border_style(Style::new().fg(ACCENT));
+        let block = panel("New label", VIOLET);
         let inner = block.inner(form_area);
         frame.render_widget(block, form_area);
 
@@ -1674,38 +1710,59 @@ impl App {
             if field == Field::NetboxResults {
                 self.netbox_area = value_area;
             }
+            if focused && field != Field::NetboxResults {
+                frame.render_widget(Block::new().style(Style::new().bg(PICK)), *row);
+            }
             let label_style = if focused {
-                Style::new().fg(ACCENT).bold()
+                Style::new().fg(VIOLET).bold()
             } else {
-                Style::new().fg(Color::Gray)
+                Style::new().fg(DIM)
             };
             frame.render_widget(
-                Line::from(format!(
-                    "{}{}",
-                    if focused { "▶ " } else { "  " },
-                    field.label()
-                ))
-                .style(label_style),
+                Line::from(vec![
+                    Span::from(if focused { "▸ " } else { "  " }).fg(VIOLET),
+                    Span::from(field.label()).style(label_style),
+                ]),
                 label_area,
             );
             let value_style = if focused {
-                Style::new().bold()
+                Style::new().fg(TEXT).bold()
             } else {
-                Style::new()
+                Style::new().fg(TEXT)
+            };
+            let choice = |value: String, color: Color| {
+                Line::from(vec![
+                    Span::from("◀ ").fg(if focused { VIOLET } else { DIM }),
+                    Span::from(value).style(value_style.fg(color)),
+                    Span::from(" ▶").fg(if focused { VIOLET } else { DIM }),
+                ])
             };
             match field {
                 Field::Mode => frame.render_widget(
-                    Line::from(format!("◀ {} ▶", self.mode.name())).style(value_style),
+                    choice(
+                        format!("{} {}", mode_icon(self.mode.key()), self.mode.name()),
+                        mode_color(self.mode.key()),
+                    ),
                     value_area,
                 ),
                 Field::Icon => frame.render_widget(
-                    Line::from(format!("◀ {} ▶", icons::NAMES[self.icon])).style(value_style),
+                    choice(icons::NAMES[self.icon].to_string(), TEXT),
                     value_area,
                 ),
                 f if f.is_toggle() => {
                     let on = self.toggles.contains(&f);
                     frame.render_widget(
-                        Line::from(if on { "[x]" } else { "[ ]" }).style(value_style),
+                        if on {
+                            Line::from(vec![
+                                Span::from("● ").fg(MINT),
+                                Span::from("on").style(value_style.fg(MINT)),
+                            ])
+                        } else {
+                            Line::from(vec![
+                                Span::from("○ ").fg(DIM),
+                                Span::from("off").style(value_style.fg(DIM)),
+                            ])
+                        },
                         value_area,
                     );
                 }
@@ -1717,25 +1774,23 @@ impl App {
                         .collect();
                     let hint = items.is_empty();
                     let list = List::new(items)
-                        .highlight_style(Style::new().bg(Color::DarkGray).bold())
-                        .highlight_symbol("▶ ");
+                        .style(Style::new().fg(TEXT))
+                        .highlight_style(Style::new().bg(PICK).bold())
+                        .highlight_symbol("▸ ");
                     frame.render_stateful_widget(list, value_area, &mut self.netbox_list);
                     if hint {
-                        frame.render_widget(
-                            Line::from("type a query, Enter").fg(Color::DarkGray),
-                            value_area,
-                        );
+                        frame.render_widget(Line::from("type a query, Enter").fg(DIM), value_area);
                     }
                 }
                 _ => {
                     let input = self.inputs.get(&field).cloned().unwrap_or_default();
                     let style = if focused {
-                        Style::new().underlined()
+                        Style::new().fg(TEXT).bold()
                     } else {
-                        Style::new().fg(Color::White)
+                        Style::new().fg(TEXT)
                     };
                     let line = if input.value.is_empty() && field == Field::TextSize {
-                        Line::from("auto").fg(Color::DarkGray)
+                        Line::from("auto").fg(DIM).italic()
                     } else {
                         Line::from(input.value.clone()).style(style)
                     };
@@ -1750,7 +1805,7 @@ impl App {
             }
         }
 
-        let block = Block::bordered().title(" Preview ");
+        let block = panel("Preview", MINT);
         let inner = block.inner(preview_area);
         frame.render_widget(block, preview_area);
         // NetBox: the object's details and device type picture on the right.
@@ -1772,10 +1827,10 @@ impl App {
             info.push(kv("History name", &label.description));
         }
         if let Some(err) = &self.preview_error {
-            info.push(Line::from(err.clone()).fg(Color::Red));
+            info.push(Line::from(format!("✗ {err}")).fg(ROSE));
         }
         if let Some(err) = &self.font_error {
-            info.push(Line::from(err.clone()).fg(Color::Red));
+            info.push(Line::from(format!("✗ {err}")).fg(ROSE));
         }
         frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), info_area);
         if self.mode == Mode::Netbox {
@@ -1937,8 +1992,44 @@ fn size_text(image: &DynamicImage) -> String {
 fn kv(key: &str, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::from(format!("{key:<13}")).fg(ACCENT),
-        Span::from(value.to_string()),
+        Span::from(value.to_string()).fg(TEXT),
     ])
+}
+
+/// A rounded panel with a coloured title.
+fn panel(title: &str, color: Color) -> Block<'static> {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .style(Style::new().bg(PANEL).fg(TEXT));
+    if title.is_empty() {
+        block
+    } else {
+        block.title(Span::from(format!(" {title} ")).fg(color).bold())
+    }
+}
+
+/// A glyph for a label type (recipe/history key).
+fn mode_icon(mode: &str) -> &'static str {
+    match mode {
+        "text" => "󰗴",
+        "cable" => "󱘖",
+        "qr" => "󰐲",
+        "image" => "󰋩",
+        "netbox" => "󰒋",
+        _ => "󰓹",
+    }
+}
+
+fn mode_color(mode: &str) -> Color {
+    match mode {
+        "text" => SKY,
+        "cable" => GOLD,
+        "qr" => MINT,
+        "image" => ROSE,
+        "netbox" => VIOLET,
+        _ => DIM,
+    }
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -1952,25 +2043,66 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-const HELP: &str = "\
-History
-  ↑↓ j k      select            Enter p   print again
-  + -         copies            /         filter by name
-  r           rename            d         delete
-  n Tab       new label         s         ask the printer
-  e           edit in the form  q         quit
+/// The keys, by where they work.
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "History",
+        &[
+            ("↑↓ j k g G", "select"),
+            ("Enter p", "print again"),
+            ("e", "edit in the form"),
+            ("+ -", "copies"),
+            ("/", "filter by name"),
+            ("r d", "rename, delete"),
+            ("n Tab", "new label"),
+            ("s", "ask the printer"),
+            ("q", "quit"),
+        ],
+    ),
+    (
+        "New label",
+        &[
+            ("Tab ↑↓ Enter", "next field"),
+            ("←→ Space", "change type, icon, toggles"),
+            ("Ctrl-P", "print"),
+            ("Enter", "search (NetBox field)"),
+            ("Esc", "back to the history"),
+        ],
+    ),
+    (
+        "Everywhere",
+        &[
+            ("Ctrl-H Ctrl-N", "history, new label"),
+            ("Ctrl-P Ctrl-S", "print, printer status"),
+            ("Ctrl-C", "quit (also Shift-Alt-Q)"),
+            ("Mouse", "click, double-click prints, wheel"),
+        ],
+    ),
+];
 
-New label
-  Tab ↑↓ Enter next field       ←→ Space  change type, icon, toggles
-  Ctrl-P      print             Enter     search (in the NetBox field)
-  Esc         back to the history
-
-Everywhere
-  Ctrl-H history   Ctrl-N new label   Ctrl-P print
-  Ctrl-S printer status   Ctrl-C Shift-Alt-Q quit
-  Mouse: click to select, double-click to print, wheel to scroll
-
-Press any key to close.";
+/// The help popup's lines: section titles in gold, keys in violet.
+fn help_lines() -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (i, (section, keys)) in HELP.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(
+            Span::from(format!(" {section}")).fg(GOLD).bold(),
+        ));
+        for (key, what) in keys.iter() {
+            lines.push(Line::from(vec![
+                Span::from(format!("   {key:<15}")).fg(VIOLET).bold(),
+                Span::from(*what).fg(TEXT),
+            ]));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(
+        Span::from(" Press any key to close.").fg(DIM).italic(),
+    ));
+    lines
+}
 
 /// The image protocol and cell size. In kitty (also inside tmux) both are
 /// known without asking the terminal; only other terminals are queried.
