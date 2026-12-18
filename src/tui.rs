@@ -2406,8 +2406,9 @@ fn draw_pic(frame: &mut Frame, area: Rect, pic: &mut Pic, cell: (u16, u16), fit:
         Pic::Kitty(image) => image.render(area, frame.buffer_mut(), cell, fit),
         Pic::Proto(proto) => {
             let resize = match fit {
-                Fit::Shrink => Resize::Scale(None),
-                Fit::Fill => Resize::Fit(None),
+                // Fit never scales up, Scale does.
+                Fit::Shrink => Resize::Fit(None),
+                Fit::Fill => Resize::Scale(None),
             };
             frame.render_stateful_widget(StatefulImage::default().resize(resize), area, proto);
         }

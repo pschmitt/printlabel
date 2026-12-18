@@ -64,7 +64,7 @@ impl KittyImage {
     /// cells, sending the image first if the terminals do not have it at
     /// this size. `cell` is a cell's size in pixels, for the aspect ratio.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, cell: (u16, u16), fit: Fit) {
-        let (cols, rows) = cells(
+        let (cols, rows, scale) = cells(
             (self.image.width(), self.image.height()),
             (area.width, area.height),
             cell,
@@ -80,7 +80,7 @@ impl KittyImage {
         if current != Some((cols, rows)) {
             self.forget();
             let id = next_id();
-            queue(&transmit(&self.image, id, cols, rows, cell));
+            queue(&transmit(&self.image, id, (cols, rows), cell, scale));
             self.placed = Some(Placed { id, cols, rows });
         }
         let Some(placed) = self.placed.as_ref() else {
@@ -143,25 +143,28 @@ fn next_id() -> u32 {
     }
 }
 
-/// The cells an image of `image` pixels takes in an area of `area` cells.
-fn cells(image: (u32, u32), area: (u16, u16), cell: (u16, u16), fit: Fit) -> (u16, u16) {
+/// The cells an image of `image` pixels takes in an area of `area` cells,
+/// and the scale it is drawn at.
+fn cells(image: (u32, u32), area: (u16, u16), cell: (u16, u16), fit: Fit) -> (u16, u16, f64) {
     if image.0 == 0 || image.1 == 0 || area.0 == 0 || area.1 == 0 {
-        return (0, 0);
+        return (0, 0, 0.0);
     }
     let (cell_width, cell_height) = (f64::from(cell.0.max(1)), f64::from(cell.1.max(1)));
     let (width, height) = (f64::from(image.0), f64::from(image.1));
-    let mut scale =
-        (f64::from(area.0) * cell_width / width).min(f64::from(area.1) * cell_height / height);
+    let max = DIACRITICS.len() as u16;
+    let (area_width, area_height) = (area.0.min(max), area.1.min(max));
+    let mut scale = (f64::from(area_width) * cell_width / width)
+        .min(f64::from(area_height) * cell_height / height);
     if fit == Fit::Shrink {
         scale = scale.min(1.0);
     }
-    let max = DIACRITICS.len() as u16;
     let count = |pixels: f64, cell: f64, limit: u16| {
-        ((pixels * scale / cell).ceil() as u16).clamp(1, limit.min(max))
+        ((pixels * scale / cell).ceil() as u16).clamp(1, limit)
     };
     (
-        count(width, cell_width, area.0),
-        count(height, cell_height, area.1),
+        count(width, cell_width, area_width),
+        count(height, cell_height, area_height),
+        scale,
     )
 }
 
@@ -177,20 +180,24 @@ fn placeholder(row: u16, col: u16) -> String {
 }
 
 /// The commands that send `image` as id `id` with a virtual placement of
-/// `cols` by `rows` cells. A larger image is scaled down first: the
-/// terminal fits it to the cells anyway.
-fn transmit(image: &DynamicImage, id: u32, cols: u16, rows: u16, cell: (u16, u16)) -> String {
+/// `cols` by `rows` cells, drawn at `scale`. The image sent fills those
+/// cells exactly, the rest transparent: a terminal stretches an image to
+/// its cells, and the cells are rounded up, so a small image would come out
+/// larger than `scale` by a different amount for every size.
+fn transmit(
+    image: &DynamicImage,
+    id: u32,
+    (cols, rows): (u16, u16),
+    cell: (u16, u16),
+    scale: f64,
+) -> String {
     let (width, height) = (
         u32::from(cols) * u32::from(cell.0.max(1)),
         u32::from(rows) * u32::from(cell.1.max(1)),
     );
-    let image = if image.width() > width || image.height() > height {
-        image.resize(width, height, FilterType::Triangle)
-    } else {
-        image.clone()
-    };
+    let image = boxed(image, (width, height), scale);
     let mut png = Vec::new();
-    if DynamicImage::ImageRgba8(image.to_rgba8())
+    if DynamicImage::ImageRgba8(image)
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .is_err()
     {
@@ -213,6 +220,28 @@ fn transmit(image: &DynamicImage, id: u32, cols: u16, rows: u16, cell: (u16, u16
         out.push_str(&command(&format!("{control};{chunk}")));
     }
     out
+}
+
+/// `image` at `scale`, at most `size`, in the top left corner of a
+/// transparent canvas of `size` pixels.
+fn boxed(image: &DynamicImage, size: (u32, u32), scale: f64) -> image::RgbaImage {
+    let scaled = |pixels: u32, limit: u32| {
+        ((f64::from(pixels) * scale).round() as u32).clamp(1, limit.max(1))
+    };
+    let (width, height) = (
+        scaled(image.width(), size.0),
+        scaled(image.height(), size.1),
+    );
+    let image = if (width, height) == (image.width(), image.height()) {
+        image.to_rgba8()
+    } else {
+        image
+            .resize_exact(width, height, FilterType::Triangle)
+            .to_rgba8()
+    };
+    let mut canvas = image::RgbaImage::new(size.0.max(1), size.1.max(1));
+    image::imageops::replace(&mut canvas, &image, 0, 0);
+    canvas
 }
 
 fn delete(id: u32) -> String {
@@ -276,18 +305,24 @@ const DIACRITICS: [char; 297] = [
 mod tests {
     use super::*;
 
+    /// The cells only, without the scale.
+    fn size(image: (u32, u32), area: (u16, u16), cell: (u16, u16), fit: Fit) -> (u16, u16) {
+        let (cols, rows, _) = cells(image, area, cell, fit);
+        (cols, rows)
+    }
+
     #[test]
     fn a_small_image_keeps_its_size_when_shrinking() {
         // 40x60 pixels in 10x20 cells: 4 by 3, whatever room there is.
-        assert_eq!(cells((40, 60), (80, 20), (10, 20), Fit::Shrink), (4, 3));
-        assert_eq!(cells((40, 60), (80, 20), (10, 20), Fit::Fill), (27, 20));
+        assert_eq!(size((40, 60), (80, 20), (10, 20), Fit::Shrink), (4, 3));
+        assert_eq!(size((40, 60), (80, 20), (10, 20), Fit::Fill), (27, 20));
     }
 
     #[test]
     fn a_large_image_is_fitted_into_the_area() {
-        assert_eq!(cells((1000, 100), (50, 10), (10, 20), Fit::Shrink), (50, 3));
-        assert_eq!(cells((100, 1000), (50, 10), (10, 20), Fit::Shrink), (2, 10));
-        assert_eq!(cells((100, 100), (0, 10), (10, 20), Fit::Shrink), (0, 0));
+        assert_eq!(size((1000, 100), (50, 10), (10, 20), Fit::Shrink), (50, 3));
+        assert_eq!(size((100, 1000), (50, 10), (10, 20), Fit::Shrink), (2, 10));
+        assert_eq!(size((100, 100), (0, 10), (10, 20), Fit::Shrink), (0, 0));
     }
 
     #[test]
@@ -299,10 +334,29 @@ mod tests {
     #[test]
     fn images_are_sent_with_their_cell_size() {
         let image = DynamicImage::new_rgba8(3, 2);
-        let sent = transmit(&image, 7, 2, 1, (10, 20));
+        let sent = transmit(&image, 7, (2, 1), (10, 20), 1.0);
         assert!(
             sent.contains("a=T,U=1,q=2,f=100,i=7,c=2,r=1,m=0;"),
             "{sent}"
         );
+    }
+
+    #[test]
+    fn images_fill_their_cells_at_their_own_scale() {
+        // 64x89 pixels in 14x28 cells round up to 5 by 4 cells: the label
+        // stays 64x89 in the top left, the rest of the 70x112 is transparent,
+        // so the terminal has nothing to stretch.
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            89,
+            image::Rgba([0, 0, 0, 255]),
+        ));
+        let (cols, rows, scale) = cells((64, 89), (35, 30), (14, 28), Fit::Shrink);
+        assert_eq!((cols, rows), (5, 4));
+        let boxed = boxed(&image, (70, 112), scale);
+        assert_eq!(boxed.dimensions(), (70, 112));
+        assert_eq!(boxed.get_pixel(63, 88)[3], 255);
+        assert_eq!(boxed.get_pixel(64, 88)[3], 0);
+        assert_eq!(boxed.get_pixel(63, 89)[3], 0);
     }
 }
