@@ -321,11 +321,11 @@ impl Netbox {
             return Some(path);
         }
         let response = ureq::get(image_url)
-            .set("Authorization", &format!("Token {}", self.token))
+            .header("Authorization", &format!("Token {}", self.token))
             .call()
             .ok()?;
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes).ok()?;
+        std::io::Read::read_to_end(&mut response.into_body().into_reader(), &mut bytes).ok()?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, bytes).ok()?;
         std::fs::rename(&tmp, &path).ok()?;

@@ -443,7 +443,7 @@ pub fn run(args: &TuiArgs) -> Result<()> {
     let mut terminal = ratatui::init();
     let picker = match tmux_viewer() {
         // tmux knows the viewer: no need to ask the terminal.
-        Some(_) => with_viewer(Picker::from_fontsize((10, 20))),
+        Some(_) => with_viewer(picker_with_cell((10, 20))),
         None => picker(),
     };
     let mut stdout = std::io::stdout();
@@ -726,7 +726,7 @@ impl App {
         let updated = with_viewer(self.picker.clone());
         let kitty = updated.protocol_type() == ProtocolType::Kitty;
         let changed = updated.protocol_type() != self.picker.protocol_type()
-            || (!kitty && updated.font_size() != self.picker.font_size());
+            || (!kitty && cell_size(&updated) != cell_size(&self.picker));
         let clients = tmux_clients();
         if kitty && !changed && clients != self.clients {
             let pics = self
@@ -1315,10 +1315,8 @@ impl App {
                 let step = if forward { 1 } else { icons::NAMES.len() - 1 };
                 self.icon = (self.icon + step) % icons::NAMES.len();
             }
-            f if f.is_toggle() => {
-                if !self.toggles.remove(&f) {
-                    self.toggles.insert(f);
-                }
+            f if f.is_toggle() && !self.toggles.remove(&f) => {
+                self.toggles.insert(f);
             }
             _ => {}
         }
@@ -1673,7 +1671,7 @@ impl App {
                         })
                     })
                     .collect();
-                let mut state = list.clone();
+                let mut state = *list;
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_style(Style::new().bg(PICK).fg(VIOLET).bold())
@@ -1877,7 +1875,7 @@ impl App {
                 self.entry_protos.insert(entry.base.clone(), pic);
             }
         }
-        let cell = self.picker.font_size();
+        let cell = cell_size(&self.picker);
         if let Some(pic) = self.entry_protos.get_mut(&entry.base) {
             draw_pic(frame, image_area, pic, cell, Fit::Shrink);
         }
@@ -2068,7 +2066,7 @@ impl App {
         .areas(inner);
         let [image_area, info_area] =
             Layout::vertical([Constraint::Min(4), Constraint::Length(4)]).areas(inner);
-        let cell = self.picker.font_size();
+        let cell = cell_size(&self.picker);
         if let Some(pic) = self.preview_proto.as_mut() {
             draw_pic(frame, image_area, pic, cell, Fit::Shrink);
         }
@@ -2099,7 +2097,7 @@ impl App {
                     Layout::vertical([Constraint::Min(0), Constraint::Length(lines.len() as u16)])
                         .areas(side_area);
                 frame.render_widget(Paragraph::new(lines), details);
-                let cell = self.picker.font_size();
+                let cell = cell_size(&self.picker);
                 if let Some(pic) = self.device_proto.as_mut() {
                     draw_pic(frame, picture, pic, cell, Fit::Fill);
                 }
@@ -2371,11 +2369,24 @@ fn picker() -> Picker {
     let kitty = std::env::var("KITTY_WINDOW_ID").is_ok_and(|id| !id.is_empty())
         || std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
     if kitty {
-        let mut picker = Picker::from_fontsize(ioctl_cell_size().unwrap_or((10, 20)));
+        let mut picker = picker_with_cell(ioctl_cell_size().unwrap_or((10, 20)));
         picker.set_protocol_type(ProtocolType::Kitty);
         return picker;
     }
-    Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((10, 20)))
+    Picker::from_query_stdio().unwrap_or_else(|_| picker_with_cell((10, 20)))
+}
+
+/// A picker with a known cell size. `Picker::from_fontsize` is deprecated in
+/// favour of asking the terminal, but tmux and `TIOCGWINSZ` already told us.
+#[allow(deprecated)]
+fn picker_with_cell(cell: (u16, u16)) -> Picker {
+    Picker::from_fontsize(cell.into())
+}
+
+/// The cell size of a picker in pixels.
+fn cell_size(picker: &Picker) -> (u16, u16) {
+    let font = picker.font_size();
+    (font.width, font.height)
 }
 
 /// The cell size in pixels from the terminal's window size, if it reports pixels.
@@ -2410,7 +2421,11 @@ fn draw_pic(frame: &mut Frame, area: Rect, pic: &mut Pic, cell: (u16, u16), fit:
                 Fit::Shrink => Resize::Fit(None),
                 Fit::Fill => Resize::Scale(None),
             };
-            frame.render_stateful_widget(StatefulImage::default().resize(resize), area, proto);
+            frame.render_stateful_widget(
+                StatefulImage::<StatefulProtocol>::default().resize(resize),
+                area,
+                proto,
+            );
         }
     }
 }
@@ -2470,13 +2485,13 @@ fn with_viewer(picker: Picker) -> Picker {
         Graphics::Sixel => ProtocolType::Sixel,
         Graphics::Blocks => ProtocolType::Halfblocks,
     };
-    if viewer.cell == picker.font_size() && protocol == picker.protocol_type() {
+    if viewer.cell == cell_size(&picker) && protocol == picker.protocol_type() {
         return picker;
     }
     let mut updated = if viewer.graphics == Graphics::Sixel {
         untmuxed_picker(viewer.cell)
     } else {
-        Picker::from_fontsize(viewer.cell)
+        picker_with_cell(viewer.cell)
     };
     updated.set_protocol_type(protocol);
     updated
@@ -2492,7 +2507,7 @@ fn untmuxed_picker(cell: (u16, u16)) -> Picker {
     // Rust's env lock orders this with our own reads and process spawns.
     std::env::set_var("TERM", "xterm-256color");
     std::env::remove_var("TERM_PROGRAM");
-    let picker = Picker::from_fontsize(cell);
+    let picker = picker_with_cell(cell);
     match term {
         Some(term) => std::env::set_var("TERM", term),
         None => std::env::remove_var("TERM"),

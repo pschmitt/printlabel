@@ -537,8 +537,8 @@ pub fn cable_label(fonts: &Fonts, label: &CableLabel) -> Result<GrayImage> {
 fn render_svg(svg: &str, width: u32, height: u32) -> Result<GrayImage> {
     use resvg::{tiny_skia, usvg};
 
-    let tree =
-        usvg::Tree::from_str(svg, &usvg::Options::default()).context("cannot parse the icon")?;
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        .context("cannot parse the icon")?;
     let mut pixmap =
         tiny_skia::Pixmap::new(width.max(1), height.max(1)).context("icon too small")?;
     let size = tree.size();
